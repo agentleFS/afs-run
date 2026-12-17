@@ -1,0 +1,286 @@
+#!/usr/bin/python3 -I
+"""Device sign-in and supervised AgentleFS worker launch. POSIX, Python 3.11+."""
+import argparse
+import base64
+import datetime
+import fcntl
+import hashlib
+import http.client
+import json
+import os
+from pathlib import Path
+import re
+import signal
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+from urllib.parse import urlencode, urlsplit
+
+ACCESS = 'urn:ietf:params:oauth:token-type:access_token'
+DEVICE = 'urn:ietf:params:oauth:grant-type:device_code'
+EXCHANGE = 'urn:ietf:params:oauth:grant-type:token-exchange'
+
+
+def require(ok):
+    if not ok:
+        raise ValueError()
+
+
+def origin(url):
+    require(re.fullmatch(r'https?://[A-Za-z0-9.-]+(:[0-9]+)?', url))
+    parsed = urlsplit(url)
+    require(parsed.scheme == 'https' or parsed.hostname == '127.0.0.1')
+    return url
+
+
+def request(base, url, form=None, polling=False, bearer=None):
+    # Direct connection to the pinned origin. Never replay a POST through redirects.
+    require(url.startswith(base + '/') and url.isprintable())
+    source = urlsplit(origin(base))
+    transport = http.client.HTTPSConnection if source.scheme == 'https' else http.client.HTTPConnection
+    conn = transport(source.hostname, source.port, timeout=5)
+    try:
+        path = url[len(base):]
+        if bearer:
+            conn.request('POST', path, '{}', {'Authorization': 'Bearer ' + bearer,
+                                              'Content-Type': 'application/json'})
+        elif form is None:
+            conn.request('GET', path)
+        else:
+            data = urlencode(form)
+            require(len(data) <= 16384)
+            conn.request('POST', path, data, {'Content-Type': 'application/x-www-form-urlencoded'})
+        res = conn.getresponse()
+        require(res.status == 200 or (polling and res.status == 400))
+        body = res.read(65537)
+        require(len(body) <= 65536)
+        response = json.loads(body)
+        if res.status == 400:
+            require(response['error'] in ('authorization_pending', 'slow_down'))
+        else:
+            require('error' not in response)
+        return response
+    finally:
+        conn.close()
+
+
+def private(folder):
+    folder.mkdir(mode=0o700, exist_ok=True)
+    s = folder.lstat()
+    require(stat.S_ISDIR(s.st_mode) and s.st_uid == os.geteuid() and stat.S_IMODE(s.st_mode) == 0o700)
+
+
+def read(path):
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, 'rb') as f:
+        s = os.fstat(fd)
+        require(stat.S_ISREG(s.st_mode) and s.st_uid == os.geteuid()
+                and stat.S_IMODE(s.st_mode) == 0o600 and s.st_size <= 65536)
+        return json.loads(f.read(65536))
+
+
+def save(path, value):
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as f:
+        try:
+            f.write((value if isinstance(value, str) else json.dumps(value)).encode())
+            f.flush()
+            os.fsync(f.fileno())
+            os.replace(f.name, path)
+            directory = os.open(path.parent, os.O_DIRECTORY)
+            try:
+                os.fsync(directory)
+            finally:
+                os.close(directory)
+        finally:
+            Path(f.name).unlink(missing_ok=True)
+
+
+def machine(state, response, started):
+    access, refresh = response['access_token'], response['refresh_token']
+    require(response['token_type'].lower() == 'bearer' and type(response['expires_in']) is int)
+    require(isinstance(access, str) and isinstance(refresh, str) and access and refresh
+            and refresh != state.get('refresh') and refresh != access and response['expires_in'] > 0)
+    return dict(state, access=access, refresh=refresh, until=started + response['expires_in'])
+
+
+def login(args):
+    issuer = args.issuer
+    meta = request(issuer, issuer + '/.well-known/oauth-authorization-server')
+    require(meta['issuer'] == issuer)
+    start = time.monotonic()
+    flow = request(issuer, meta['device_authorization_endpoint'], {'client_id': args.client_id})
+    uri, code = flow['verification_uri'], flow['user_code']
+    require(uri.startswith(issuer + '/') and uri.isprintable() and code.isprintable())
+    print('Open', uri, 'and enter', code, file=sys.stderr, flush=True)
+    interval = flow.get('interval', 5)
+    require(type(interval) is int and interval >= 1)
+    deadline = start + min(flow['expires_in'], 1800)
+    while time.monotonic() + interval < deadline:
+        time.sleep(interval)
+        started = time.time()
+        reply = request(issuer, meta['token_endpoint'], dict(
+            grant_type=DEVICE, client_id=args.client_id, device_code=flow['device_code']), polling=True)
+        if 'error' not in reply:
+            return machine(dict(issuer=issuer, endpoint=meta['token_endpoint'],
+                                client=args.client_id, server=args.server), reply, started)
+        if reply['error'] == 'slow_down':
+            interval += 5
+    raise ValueError()
+
+
+def subject(args):
+    directory = Path.home() / '.afs-run'
+    private(directory)
+    path = directory / hashlib.sha256(args.server.encode()).hexdigest()
+    fresh = login(args) if args.action == 'login' else None
+    # Lock the directory, not an inode that rotation replaces. Re-read inside the lock.
+    fd = os.open(directory, os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        if fresh:
+            save(path, fresh)
+            return fresh
+        state = read(path)
+        require(state['server'] == args.server)
+        started = time.time()
+        if state['until'] <= started + 30:
+            reply = request(state['issuer'], state['endpoint'], dict(
+                grant_type='refresh_token', client_id=state['client'], refresh_token=state['refresh']))
+            state = machine(state, reply, started)
+            save(path, state)
+        return state
+    finally:
+        os.close(fd)
+
+
+def decode(part):
+    return json.loads(base64.urlsafe_b64decode(part + '=' * (-len(part) % 4)))
+
+
+def check_agent(server, token):
+    # Shape and lifetime guards only. The resource server alone verifies signatures.
+    header, payload, signature = token.split('.')
+    claims = decode(payload)
+    require(signature and decode(header)['typ'] == 'at+jwt' and claims['iss'] == claims['aud'] == server
+            and claims['sub'] and claims['act']['sid'] and claims['afs_seat']
+            and type(claims['iat']) is int and type(claims['exp']) is int
+            and 0 < claims['exp'] - claims['iat'] <= 900 and claims['iat'] <= time.time() < claims['exp'])
+    return claims
+
+
+def agent_token(server, response, forbidden):
+    token = response['access_token']
+    require(token not in forbidden and response['issued_token_type'] == ACCESS
+            and response['token_type'].lower() == 'bearer' and 'refresh_token' not in response
+            and type(response['expires_in']) is int and 0 < response['expires_in'] <= 900)
+    check_agent(server, token)
+    return token
+
+
+def encoded(name):
+    return ''.join(chr(b) if chr(b).isalnum() and b < 128 or b in b'_-' else '%%%02X' % b
+                   for b in name.encode())
+
+
+def acquire(args):
+    if args.hook is not None:
+        require(args.hook)
+        data = Path(os.getenv('CLAUDE_PLUGIN_DATA') or Path.home() / '.afs') / 'agents'
+        private(data)
+        kept = read(data / (encoded(args.hook) + '.json'))
+        require(kept['agent'] == args.agent)
+        until = datetime.datetime.fromisoformat(kept['expires_at']).timestamp()
+        token = kept['access_token']
+        claims = check_agent(args.server, token)
+        require(time.time() < until)
+        me = request(args.server, args.server + '/api/whoami', bearer=token)['me']
+        require(me['kind'] == 'agent' and me['id'] == claims['sub'])
+        return token, min(until, claims['exp']), claims
+
+    state = subject(args)
+    started = time.time()
+    response = request(args.server, args.server + '/oauth/token', dict(
+        grant_type=EXCHANGE, subject_token_type=ACCESS, subject_token=state['access'], agent=args.agent))
+    token = agent_token(args.server, response, (state['access'], state['refresh']))
+    claims = check_agent(args.server, token)
+    return token, min(started + response['expires_in'], claims['exp']), claims
+
+
+def run(args):
+    require(args.command and 0 < args.renew_every <= 450)
+    token, until, initial = acquire(args)
+    require(until > time.time())
+    with tempfile.TemporaryDirectory() as directory:
+        path = Path(directory) / 'token'
+        save(path, token)
+        env = dict(os.environ, AFS_TOKEN=token, AFS_TOKEN_FILE=str(path))
+        # Defer shutdown until the process group exists and cleanup is armed.
+        pending = []
+        shutdown = (signal.SIGTERM, signal.SIGHUP, signal.SIGINT)
+        for sig in shutdown:
+            signal.signal(sig, lambda *_: pending.append(True))
+        worker = subprocess.Popen(args.command, env=env, start_new_session=True)
+        try:
+            for sig in shutdown:
+                signal.signal(sig, stop)
+            require(not pending)
+            while True:
+                remaining = until - time.time()
+                require(remaining > 0)
+                delay = remaining if args.hook else min(args.renew_every, max(1, remaining / 2), remaining)
+                try:
+                    return worker.wait(timeout=delay)
+                except subprocess.TimeoutExpired:
+                    require(not args.hook)
+                # Bound even a stalled connection or a contended refresh lock.
+                signal.alarm(max(1, int(until - time.time())))
+                try:
+                    token, until, current = acquire(args)
+                    require(all(current[k] == initial[k] for k in ('sub', 'act', 'afs_seat')))
+                    save(path, token)
+                finally:
+                    signal.alarm(0)
+        finally:
+            for sig in shutdown:
+                signal.signal(sig, signal.SIG_IGN)
+            try:
+                os.killpg(worker.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            worker.wait()
+
+
+def stop(*_):
+    raise InterruptedError()
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--server', required=True, type=origin)
+    actions = parser.add_subparsers(dest='action', required=True)
+    sign_in = actions.add_parser('login')
+    sign_in.add_argument('--issuer', required=True, type=origin)
+    sign_in.add_argument('--client-id', required=True)
+    launch = actions.add_parser('run')
+    launch.add_argument('--renew-every', type=int, default=300)
+    launch.add_argument('--hook')
+    launch.add_argument('agent')
+    launch.add_argument('command', nargs=argparse.REMAINDER)
+    args = parser.parse_args()
+    os.umask(0o077)
+    for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP, signal.SIGALRM):
+        signal.signal(sig, stop)
+    if args.action == 'login':
+        subject(args)
+        return 0
+    return run(args)
+
+
+if __name__ == '__main__':
+    try:
+        sys.exit(main())
+    except Exception:
+        # HTTP bodies, JWTs, form fields and exception messages can all carry credentials.
+        sys.exit('afs-run: authorization or worker failed. Check sign-in, private storage and seat.')
