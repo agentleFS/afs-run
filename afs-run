@@ -72,13 +72,14 @@ def private(folder):
     require(stat.S_ISDIR(s.st_mode) and s.st_uid == os.geteuid() and stat.S_IMODE(s.st_mode) == 0o700)
 
 
-def read(path):
+def read(path, raw=False):
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     with os.fdopen(fd, 'rb') as f:
         s = os.fstat(fd)
         require(stat.S_ISREG(s.st_mode) and s.st_uid == os.geteuid()
                 and stat.S_IMODE(s.st_mode) == 0o600 and s.st_size <= 65536)
-        return json.loads(f.read(65536))
+        data = f.read(65536)
+        return data.decode() if raw else json.loads(data)
 
 
 def save(path, value):
@@ -106,6 +107,7 @@ def machine(state, response, started):
 
 
 def login(args):
+    require(re.fullmatch(r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}', args.mother))
     issuer = args.issuer
     meta = request(issuer, issuer + '/.well-known/oauth-authorization-server')
     require(meta['issuer'] == issuer)
@@ -124,7 +126,7 @@ def login(args):
             grant_type=DEVICE, client_id=args.client_id, device_code=flow['device_code']), polling=True)
         if 'error' not in reply:
             return machine(dict(issuer=issuer, endpoint=meta['token_endpoint'],
-                                client=args.client_id, server=args.server), reply, started)
+                                client=args.client_id, server=args.server, mother=args.mother), reply, started)
         if reply['error'] == 'slow_down':
             interval += 5
     raise ValueError()
@@ -152,7 +154,7 @@ def subject(args):
             save(path, fresh)
             return fresh
         state = read(path)
-        require(state['server'] == args.server)
+        require(state['server'] == args.server and state['mother'] == args.agent)
         started = time.time()
         if state['until'] <= started + 30:
             reply = request(state['issuer'], state['endpoint'], dict(
@@ -193,6 +195,22 @@ def encoded(name):
                    for b in name.encode())
 
 
+def same_seat(first, current):
+    return all(current.get(k) == first.get(k) for k in ('sub', 'afs_org', 'act', 'afs_seat'))
+
+
+def parent_token(server):
+    # The launch JWT may have expired. Only its identity is used for continuity.
+    # The server authenticates the current JWT and checks the entire seat chain.
+    initial = decode(os.environ['AFS_TOKEN'].split('.')[1])
+    path = Path(os.environ['AFS_TOKEN_FILE'])
+    require(path.is_absolute())
+    token = read(path, raw=True)
+    current = check_agent(server, token)
+    require(initial['iss'] == server and same_seat(initial, current))
+    return token
+
+
 def acquire(args):
     if args.hook is not None:
         require(args.hook)
@@ -208,12 +226,25 @@ def acquire(args):
         require(me['kind'] == 'agent' and me['id'] == claims['sub'])
         return token, min(until, claims['exp']), claims
 
-    state = subject(args)
+    if args.action == 'delegate':
+        driver = parent_token(args.server)
+        forbidden = (driver, os.environ['AFS_TOKEN'])
+    else:
+        state = subject(args)
+        driver = state['access']
+        forbidden = (driver, state['refresh'])
     started = time.time()
     response = request(args.server, args.server + '/oauth/token', dict(
-        grant_type=EXCHANGE, subject_token_type=ACCESS, subject_token=state['access'], agent=args.agent))
-    token = agent_token(args.server, response, (state['access'], state['refresh']))
+        grant_type=EXCHANGE, subject_token_type=ACCESS, subject_token=driver, agent=args.agent))
+    token = agent_token(args.server, response, forbidden)
     claims = check_agent(args.server, token)
+    if args.action == 'delegate':
+        parent = check_agent(args.server, driver)
+        actor = base64.urlsafe_b64encode(bytes.fromhex(parent['sub'].replace('-', ''))).decode().rstrip('=')
+        require(claims['act']['sub'] == actor and claims['act']['sid'] == parent['act']['sid']
+                and claims['act'].get('act') and claims['exp'] <= parent['exp'])
+    else:
+        require(claims['sub'] == state['mother'])
     return token, min(started + response['expires_in'], claims['exp']), claims
 
 
@@ -262,7 +293,7 @@ def run(args):
                 signal.alarm(max(1, int(until - time.time())))
                 try:
                     token, until, current = acquire(args)
-                    require(all(current[k] == initial[k] for k in ('sub', 'act', 'afs_seat')))
+                    require(same_seat(initial, current))
                     save(path, token)
                 finally:
                     signal.alarm(0)
@@ -270,6 +301,14 @@ def run(args):
             for sig in shutdown:
                 signal.signal(sig, signal.SIG_IGN)
             try:
+                # Nested launchers share this group but supervise their own groups.
+                # Let them run cleanup before forcing the remaining members out.
+                os.killpg(worker.pid, signal.SIGTERM)
+                deadline = time.monotonic() + 0.5
+                while time.monotonic() < deadline:
+                    worker.poll()
+                    os.killpg(worker.pid, 0)
+                    time.sleep(0.01)
                 os.killpg(worker.pid, signal.SIGKILL)
             except ProcessLookupError:
                 pass
@@ -287,15 +326,21 @@ def main():
     sign_in = actions.add_parser('login')
     sign_in.add_argument('--issuer', required=True, type=origin)
     sign_in.add_argument('--client-id', required=True)
-    launch = actions.add_parser('run')
-    launch.add_argument('--renew-every', type=int, default=300)
-    launch.add_argument('--hook')
-    launch.add_argument('agent')
-    launch.add_argument('command', nargs=argparse.REMAINDER)
+    sign_in.add_argument('--mother', required=True)
+    for action in ('run', 'delegate'):
+        launch = actions.add_parser(action)
+        launch.add_argument('--renew-every', type=int, default=300)
+        launch.set_defaults(hook=None)
+        if action == 'run':
+            launch.add_argument('--hook')
+        launch.add_argument('agent')
+        launch.add_argument('command', nargs=argparse.REMAINDER)
     args = parser.parse_args()
     os.umask(0o077)
     for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP, signal.SIGALRM):
         signal.signal(sig, stop)
+    if args.action != 'delegate':
+        require('AFS_TOKEN_FILE' not in os.environ)
     if args.action == 'login':
         subject(args)
         return 0

@@ -66,3 +66,21 @@ class Security(unittest.TestCase):
 
     def test_hook_name(self):
         self.assertEqual(app['encoded']('../a/~é'), '%2E%2E%2Fa%2F%7E%C3%A9')
+
+    def test_delegation_reads_rotated_file_and_fails_closed(self):
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / 'token'
+            parent = jwt()
+            with patch.dict(os.environ, AFS_TOKEN_FILE=str(path), AFS_TOKEN=parent):
+                with self.assertRaises(FileNotFoundError):
+                    app['parent_token']('https://example.org')
+                app['save'](path, parent)
+                with self.assertRaises(ValueError):
+                    app['parent_token']('https://another.example.org')
+                rotated = jwt()
+                app['save'](path, rotated)
+                self.assertEqual(app['parent_token']('https://example.org'), rotated)
+                app['save'](path, jwt(-1))
+                with self.assertRaises(ValueError):
+                    app['parent_token']('https://example.org')
