@@ -133,12 +133,21 @@ def login(args):
 def subject(args):
     directory = Path.home() / '.afs-run'
     private(directory)
-    path = directory / hashlib.sha256(args.server.encode()).hexdigest()
+    directory = directory / hashlib.sha256(args.server.encode()).hexdigest()
+    private(directory)
+    path = directory / 'session'
     fresh = login(args) if args.action == 'login' else None
-    # Lock the directory, not an inode that rotation replaces. Re-read inside the lock.
+    # Lock just this resource's directory, not an inode that rotation replaces. Re-read inside the lock.
     fd = os.open(directory, os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
+        deadline = time.monotonic() + 10
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                require(time.monotonic() < deadline)
+                time.sleep(0.05)
         if fresh:
             save(path, fresh)
             return fresh
@@ -226,14 +235,18 @@ def run(args):
             for sig in shutdown:
                 signal.signal(sig, stop)
             require(not pending)
+            events = {signal.SIGCHLD, signal.SIGUSR1}
+            signal.pthread_sigmask(signal.SIG_BLOCK, events)
             while True:
                 remaining = until - time.time()
                 require(remaining > 0)
                 delay = remaining if args.hook else min(args.renew_every, max(1, remaining / 2), remaining)
-                try:
-                    return worker.wait(timeout=delay)
-                except subprocess.TimeoutExpired:
-                    require(not args.hook)
+                if worker.poll() is not None:
+                    return worker.returncode
+                event = signal.sigtimedwait(events, delay)
+                if event and event.si_signo == signal.SIGCHLD:
+                    continue
+                require(not args.hook)
                 # Bound even a stalled connection or a contended refresh lock.
                 signal.alarm(max(1, int(until - time.time())))
                 try:

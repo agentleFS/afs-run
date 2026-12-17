@@ -36,7 +36,7 @@ the inherited environment. This supervisor is not a sandbox.
 Each run exchanges separately. `AFS_TOKEN` is the initial agent JWT only.
 Long-running workers must reopen `AFS_TOKEN_FILE` for each call (raw JWT).
 The supervisor exchanges again every 300 seconds or halfway to expiry, whichever
-comes first. `--renew-every SECONDS` sets the interval cap (1–450). It kills the
+comes first. `--renew-every SECONDS` sets the interval cap (1–450). Send SIGUSR1 to request immediate renewal in machine mode. It kills the
 worker process group on refusal, failed renewal or interruption. Workers escaping
 the group or a supervisor killed with SIGKILL are outside this guarantee.
 Hook mode reads the plugin's prepared agent file and checks it with the server.
