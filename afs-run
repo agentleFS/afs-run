@@ -248,6 +248,16 @@ def acquire(args):
     return token, min(started + response['expires_in'], claims['exp']), claims
 
 
+def shutdown_grace(actor):
+    # A child supervisor must force its own group down before its parent
+    # escalates. Reserve half the remaining grace for each successive level.
+    grace = 0.6
+    while 'act' in actor:
+        actor = actor['act']
+        grace /= 2
+    return grace
+
+
 def run(args):
     require(args.command and 0 < args.renew_every <= 450)
     token, until, initial = acquire(args)
@@ -304,7 +314,7 @@ def run(args):
                 # Nested launchers share this group but supervise their own groups.
                 # Let them run cleanup before forcing the remaining members out.
                 os.killpg(worker.pid, signal.SIGTERM)
-                deadline = time.monotonic() + 0.5
+                deadline = time.monotonic() + shutdown_grace(initial['act'])
                 while time.monotonic() < deadline:
                     worker.poll()
                     os.killpg(worker.pid, 0)
