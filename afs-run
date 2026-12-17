@@ -230,6 +230,15 @@ def run(args):
         shutdown = (signal.SIGTERM, signal.SIGHUP, signal.SIGINT)
         for sig in shutdown:
             signal.signal(sig, lambda *_: pending.append(True))
+        # A child can request renewal before Popen returns. Catch that request
+        # without making the child inherit a blocked signal mask across exec.
+        early_renewal = False
+
+        def remember_renewal(*_):
+            nonlocal early_renewal
+            early_renewal = True
+
+        signal.signal(signal.SIGUSR1, remember_renewal)
         worker = subprocess.Popen(args.command, env=env, start_new_session=True)
         try:
             for sig in shutdown:
@@ -237,6 +246,8 @@ def run(args):
             require(not pending)
             events = {signal.SIGCHLD, signal.SIGUSR1}
             signal.pthread_sigmask(signal.SIG_BLOCK, events)
+            if early_renewal:
+                os.kill(os.getpid(), signal.SIGUSR1)
             while True:
                 remaining = until - time.time()
                 require(remaining > 0)
