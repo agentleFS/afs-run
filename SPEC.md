@@ -20,6 +20,8 @@ the server's to define; this describes only what the client relies on.
 - Every request goes directly to its origin. Redirects and proxy variables are not
   followed. Each network step may take 5 seconds and a whole request 10. A response over 64
   KiB is refused (16 MiB when listing tasks), as is a token request form over 16 KiB.
+- A name lookup cannot be interrupted. A stalled resolver can hold up any time limit here,
+  and a stop, until it gives up.
 
 ## Machine sign-in (`login`)
 
@@ -70,7 +72,8 @@ outlive the parent's.
   `sub`, `afs_org`, `act` and `afs_seat`.
 - If a renewal gets no usable answer (no connection, a timeout, a 429 or a 5xx), it is tried
   again after growing, randomized waits of up to 60 seconds, never past the token's expiry. A
-  machine refresh that may have reached the issuer is not repeated, because its token rotates.
+  machine refresh that may have reached the issuer is not repeated by that launch, because its
+  token rotates. A later launch does send it again, and may need a new sign-in.
 - On refusal, a changed seat, expiry or interruption, and also when the command exits, the
   process group gets `SIGTERM` and then `SIGKILL`, after a grace of 0.6 seconds for `run`,
   halved for each level of `delegate`.
@@ -80,8 +83,8 @@ outlive the parent's.
   one if the reason is refused; then the agent's seat, even if giving back a task failed
   (`POST <resource>/api/claim`, action `release`). This takes at most 6 seconds. Whatever
   cannot be given back lapses on the server.
-- Launches of one agent on one machine share its seat. Only the last to exit gives anything
-  back. When a parent is stopped, a `delegate` beneath it may be killed before it finishes.
+- Launches of one agent on one machine share its seat, hook mode included. Only the last to
+  exit gives anything back, and not if it is in hook mode. When a parent is stopped, a `delegate` beneath it may be killed before it finishes.
 - `delegate` reads only the parent's `AFS_TOKEN` and `AFS_TOKEN_FILE`. It never falls back to
   the machine sign-in.
 
@@ -103,6 +106,6 @@ The hook took the seat, and other sub-agents may share it, so nothing is given b
 - `~/.afs-run/<SHA-256 of the resource origin>/session` holds one sign-in per resource, as
   plaintext JSON.
 - `~/.afs-run/<same hash>/agents/<agent UUID>` is an empty lock file, held by each launch of
-  that agent and removed by the last to exit.
+  that agent and removed by the last to exit. A launch killed with `SIGKILL` can leave it behind.
 - Folders MUST be mode 0700 and files 0600, owned by the current user, and not symbolic
   links; anything else is refused. Refresh is serialized with a lock on the folder.

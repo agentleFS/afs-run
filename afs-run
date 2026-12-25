@@ -49,6 +49,8 @@ class Transient(Exception):
 
 def stop(*_):
     # Only the first signal raises, so a second one cannot interrupt the cleanup the first began.
+    # The exception can be lost: a time limit that ends in the same instant replaces it, and a finalizer
+    # swallows it. `stopping` cannot, so every loop checks it before going on.
     global stopping
     if not stopping:
         stopping = True
@@ -167,7 +169,6 @@ def machine(state, response, started):
 
 
 def login(args):
-    require(UUID.fullmatch(args.mother))
     issuer = args.issuer
     meta = request(issuer, issuer + '/.well-known/oauth-authorization-server')
     require(meta['issuer'] == issuer)
@@ -180,6 +181,7 @@ def login(args):
     require(type(interval) is int and interval >= 1)
     deadline = start + min(flow['expires_in'], 1800)
     while time.monotonic() + interval < deadline:
+        require(not stopping)
         time.sleep(interval)
         started = time.time()
         reply = request(issuer, meta['token_endpoint'], dict(
@@ -285,7 +287,6 @@ def parent_token(server):
 
 def acquire(args):
     if args.hook is not None:
-        require(args.hook)
         data = Path(os.getenv('CLAUDE_PLUGIN_DATA') or Path.home() / '.afs') / 'agents'
         private(data)
         kept = read(data / (encoded(args.hook) + '.json'))
@@ -350,17 +351,26 @@ def give_back_tasks(server, token):
                         break
                     except ValueError:
                         pass
+                    except Transient:
+                        break  # Go on to the next. The time limit bounds them all.
         if 'my_rows_more' not in reply:
             return
         page = dict(target='me', page_token=reply['my_rows_more'])
 
 
-def give_back(server, token, path, fd):
-    # Best effort, once the worker is dead. What cannot be given back lapses on the server.
+def leave_seat(args, path, fd):
     try:
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
         return  # Another launch here still works under this seat.
+    # A hook's seat was taken by the hook, for any sub-agent of that type. It is not ours to give back.
+    if args.token and args.hook is None:
+        give_back(args.server, args.token)
+    path.unlink(missing_ok=True)
+
+
+def give_back(server, token):
+    # Best effort, once the worker is dead. What cannot be given back lapses on the server.
     claims = decode(token.split('.')[1])
 
     def seat():
@@ -374,7 +384,6 @@ def give_back(server, token, path, fd):
                 work()
         except (Exception, Expired):
             pass
-    path.unlink(missing_ok=True)
 
 
 def shutdown_grace(actor):
@@ -388,24 +397,21 @@ def shutdown_grace(actor):
 
 
 def run(args):
-    require(args.command and 0 < args.renew_every <= 450)
-    if args.hook is not None:
-        # The hook took this seat, and sub-agents of one type share it. It is not ours to give back.
-        return supervise(args, *acquire(args))
     # Lock before the exchange that takes the seat, so no other launch gives it back in between.
     agent = args.agent if UUID.fullmatch(args.agent) else acquire(args)[2]['sub']
     require(UUID.fullmatch(agent))
     with within(30):
         path, fd = share_seat(args.server, agent)
-    token, until, initial = acquire(args)
-    require(initial['sub'] == agent)
+    args.token = None
     try:
+        token, until, initial = acquire(args)
+        require(initial['sub'] == agent)
         return supervise(args, token, until, initial)
     finally:
         try:
             begin_cleanup()
         finally:
-            give_back(args.server, args.token, path, fd)
+            leave_seat(args, path, fd)
 
 
 def supervise(args, token, until, initial):
@@ -440,11 +446,10 @@ def supervise(args, token, until, initial):
             failures = 0
             while True:
                 remaining = until - time.time()
-                require(remaining > 0)
+                require(remaining > 0 and not stopping)
                 delay = remaining if args.hook else min(args.renew_every, max(1, remaining / 2), remaining)
                 if failures:
-                    # Spread out, so workers cut off together do not all come back together.
-                    delay = min(remaining, random.uniform(0.5, 1) * min(60, 2 ** failures))
+                    delay = min(remaining, retry_delay(failures))
                 if worker.poll() is not None:
                     # A negative code is the signal that ended the worker. Report it as a shell does.
                     return worker.returncode if worker.returncode >= 0 else 128 - worker.returncode
@@ -467,6 +472,11 @@ def supervise(args, token, until, initial):
                 begin_cleanup()
             finally:
                 end_group(worker, initial['act'])
+
+
+def retry_delay(failures):
+    # Spread out, so workers cut off together do not all come back together.
+    return random.uniform(0.5, 1) * min(60, 2 ** failures)
 
 
 def begin_cleanup():
@@ -508,6 +518,15 @@ def main():
         launch.add_argument('agent')
         launch.add_argument('command', nargs=argparse.REMAINDER)
     args = parser.parse_args()
+    if args.action == 'login':
+        if not UUID.fullmatch(args.mother):
+            parser.error('--mother must be the UUID of an agent')
+    elif not args.command:
+        parser.error('give the command to run')
+    elif not 0 < args.renew_every <= 450:
+        parser.error('--renew-every must be from 1 to 450')
+    elif args.hook == '':
+        parser.error('--hook must name a sub-agent')
     args.umask = os.umask(0o077)  # Ours is private. The worker gets the caller's back.
     for sig in STOPS:
         signal.signal(sig, stop)

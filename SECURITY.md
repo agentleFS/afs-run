@@ -16,6 +16,8 @@ There is no supported release yet. Fixes go to `main`.
   running as you can read them**. Run only workers you trust with everything you can reach.
 - `afs-run` is not a sandbox. Workers inherit your environment. A worker that leaves its
   process group, or an `afs-run` killed with `SIGKILL`, escapes the shutdown guarantee.
+  A parent kills a `delegate` that outlasts its grace, so one held up by a stalled name lookup
+  can leave its worker running. That worker's token still expires.
 - The mother binding is checked locally and does not limit a stolen machine credential.
 - Releases are signed by this repository's workflow. Someone able to run that workflow on a
   version tag could sign a malicious release.

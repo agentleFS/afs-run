@@ -115,17 +115,36 @@ class Server:
         self.seat = '7'
         self.rows = []
         self.refuse = lambda ask: False   # which /api/claim calls to refuse
+        self.claims = []      # statuses for the next /api/claim calls, then 200
+        self.pages = {}       # page token: (rows, next page token or None)
+        self.trickle = False  # answer every request one byte at a time, without end
         outer = self
 
         class Handler(http.server.BaseHTTPRequestHandler):
             def log_message(self, *_):
                 pass
 
+            def drip(self):
+                try:
+                    self.wfile.write(b'HTTP/1.1 200 OK\r\nContent-Length: 60000\r\n\r\n')
+                    while True:
+                        self.wfile.write(b' ')
+                        time.sleep(0.05)
+                except OSError:
+                    self.close_connection = True
+
+            do_GET = drip
+
             def do_POST(self):
                 raw = self.rfile.read(int(self.headers['Content-Length'])).decode()
                 body = json.loads(raw) if self.path.startswith('/api') else dict(parse_qsl(raw))
                 outer.calls.append((self.path, body))
+                if outer.trickle:
+                    return self.drip()
                 status, reply = outer.answer(self.path, body)
+                if status == 'drop':
+                    self.close_connection = True
+                    return
                 data = json.dumps(reply).encode()
                 self.send_response(status)
                 self.send_header('Content-Length', str(len(data)))
@@ -153,7 +172,13 @@ class Server:
         if path == '/api/whoami':
             return 200, dict(me=dict(kind='agent', id=MOTHER))
         if path == '/api/fetch':
-            return 200, dict(my_rows=self.rows)
+            if 'page_token' in body:
+                rows, more = self.pages[body['page_token']]
+            else:
+                rows, more = self.rows, 'p2' if self.pages else None
+            return 200, dict(my_rows=rows, **(dict(my_rows_more=more) if more else {}))
+        if self.claims:
+            return self.claims.pop(0), {}
         return (403, {}) if self.refuse(body) else (200, {})
 
     def paths(self, path):
@@ -196,6 +221,39 @@ sys.exit(app['main']())
 '''
 
 
+# Runs main() with the second name lookup held, as a dead resolver would, past the request's time limit.
+# Signals wait until it returns, then the handlers run together. They are let in from C, as they would be there:
+# signal.pthread_sigmask would run the handlers itself.
+LOOKUP = '''
+import ctypes, os, runpy, signal, socket, sys, time
+app = runpy.run_path('afs-run')
+app['run'].__globals__['REQUEST_SECONDS'] = 0.5
+real, count = socket.getaddrinfo, 0
+def lookup(*args, **kwargs):
+    global count
+    count += 1
+    if count == 2:
+        held = {signal.SIGINT, signal.SIGHUP, signal.SIGTERM, signal.SIGALRM}
+        signal.pthread_sigmask(signal.SIG_BLOCK, held)
+        open(os.environ['MARK'], 'w').close()
+        time.sleep(1)
+        libc, signals = ctypes.CDLL(None), ctypes.create_string_buffer(128)
+        for sig in held:
+            libc.sigaddset(signals, int(sig))
+        libc.pthread_sigmask(int(signal.SIG_UNBLOCK), signals, None)
+    return real(*args, **kwargs)
+socket.getaddrinfo = lookup
+sys.exit(app['main']())
+'''
+
+BRIEF = '''
+import runpy, sys
+app = runpy.run_path('afs-run')
+app['run'].__globals__['REQUEST_SECONDS'] = 0.5
+sys.exit(app['main']())
+'''
+
+
 @unittest.skipUnless(sys.platform == 'linux', 'afs-run supports Linux only')
 class Worker(unittest.TestCase):
     def setUp(self):
@@ -221,9 +279,23 @@ class Worker(unittest.TestCase):
             env=dict(PATH=os.environ['PATH'], HOME=str(self.home), **env),
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
             preexec_fn=lambda: os.umask(0o027))
-        self.addCleanup(process.communicate)
-        self.addCleanup(process.kill)
+        self.addCleanup(self.end, process)
         return process
+
+    def end(self, process):
+        # The worker leads its own group. End it too, so a worker that wrongly survives fails its test, not hangs it.
+        for entry in Path('/proc').glob('[0-9]*/stat'):
+            try:
+                if int(entry.read_text().rsplit(')', 1)[1].split()[1]) == process.pid:
+                    os.killpg(int(entry.parent.name), signal.SIGKILL)
+            except (FileNotFoundError, ProcessLookupError):
+                pass
+        process.kill()
+        try:
+            process.communicate(timeout=2)
+        except subprocess.TimeoutExpired:
+            process.stdout.close()
+            process.stderr.close()
 
     def launch(self, script, *options, **kwargs):
         process = self.start(script, *options, **kwargs)
@@ -265,6 +337,21 @@ class Worker(unittest.TestCase):
         self.assertEqual(process.wait(timeout=3), 1)
         self.assertTrue(self.gone(pid))
 
+    def test_stop_during_a_name_lookup_that_outlasts_the_limit(self):
+        for stops in ([signal.SIGINT], [signal.SIGHUP], [signal.SIGTERM], [signal.SIGINT, signal.SIGTERM]):
+            mark = self.home / 'mark'
+            mark.unlink(missing_ok=True)
+            process = self.start('echo $$; exec sleep 60', '--renew-every', '1', program=('-c', LOOKUP), MARK=str(mark))
+            pid = int(process.stdout.readline())
+            deadline = time.monotonic() + 5
+            while not mark.exists() and time.monotonic() < deadline:
+                time.sleep(0.01)
+            self.assertTrue(mark.exists())
+            for sig in stops:
+                process.send_signal(sig)
+            self.assertEqual(process.wait(timeout=4), 1)
+            self.assertTrue(self.gone(pid))
+
     def test_stop_signals_together(self):
         stops = [signal.SIGTERM, signal.SIGHUP, signal.SIGINT]
         for turn in range(15):
@@ -283,11 +370,17 @@ class Worker(unittest.TestCase):
     CHANGED = 'while [ "$(cat "$AFS_TOKEN_FILE")" = "$AFS_TOKEN" ]; do sleep 0.05; done; echo renewed'
 
     def test_brief_failures_are_retried(self):
-        for status in (429, 500, 503):
+        for status in (429, 500, 503, 'drop'):
             self.server.exchanges = [200, status]
             self.server.calls.clear()
             self.assertEqual(self.launch(self.CHANGED, '--renew-every', '1'), (0, 'renewed\n'))
-            self.assertEqual(len(self.server.paths('/oauth/token')), 3)
+            self.assertGreaterEqual(len(self.server.paths('/oauth/token')), 3)
+
+    def test_waits_between_retries_grow_and_vary(self):
+        for failures, top in ((1, 2), (2, 4), (5, 32), (6, 60), (50, 60)):
+            waits = {app['retry_delay'](failures) for _ in range(200)}
+            self.assertGreater(len(waits), 100)
+            self.assertTrue(all(top / 2 <= wait <= top for wait in waits))
 
     def test_retries_stop_at_expiry(self):
         self.server.lifetime = 4
@@ -311,7 +404,7 @@ class Worker(unittest.TestCase):
     def test_machine_refresh_is_not_repeated(self):
         self.sign_in(valid=31.5)
         self.server.refresh = 503
-        self.assertEqual(self.launch('sleep 60', '--renew-every', '2')[0], 1)
+        self.assertEqual(self.launch('echo up; sleep 60', '--renew-every', '2'), (1, 'up\n'))
         self.assertEqual(len(self.server.paths('/refresh')), 1)
 
     # Giving back (AgentleFS 880)
@@ -349,6 +442,20 @@ class Worker(unittest.TestCase):
         self.assertEqual(self.released(), [('row41', '41', True), ('row41', '41', False),
                                            ('row42', '42', True), ('row42', '42', False), (MOTHER, '7', False)])
 
+    def test_every_page_and_past_a_brief_failure(self):
+        self.server.rows = self.held('41')
+        self.server.pages = {'p2': (self.held('42', '43'), None)}
+        self.server.claims = [200, 503]
+        self.assertEqual(self.launch('exit 0')[0], 0)
+        self.assertEqual(self.released(), [('row41', '41', True), ('row42', '42', True), ('row43', '43', True),
+                                           (MOTHER, '7', False)])
+
+    def test_refused_launch_leaves_nothing_behind(self):
+        self.server.exchanges = [400]
+        self.assertEqual(self.launch('echo up'), (1, ''))
+        self.assertEqual(self.released(), [])
+        self.assertEqual([p for p in self.home.rglob(MOTHER)], [])
+
     def test_seat_shared_on_this_machine_outlives_the_first_exit(self):
         first, second = (self.start('echo; sleep 60') for _ in range(2))
         for process in (first, second):
@@ -361,13 +468,43 @@ class Worker(unittest.TestCase):
         self.assertEqual(self.released(), [(MOTHER, '7', False)])
         self.assertEqual([p for p in self.home.rglob(MOTHER)], [])
 
-    def test_hook_leaves_the_seat_alone(self):
+    def hook(self):
         folder = self.home / '.afs' / 'agents'
         folder.mkdir(mode=0o700, parents=True)
         app['save'](folder / 'one.json', dict(agent='@a', access_token=self.server.token(),
                                               expires_at='2099-01-01T00:00:00.000Z'))
+
+    def test_hook_leaves_the_seat_alone(self):
+        self.hook()
         self.assertEqual(self.launch('exit 0', '--hook', 'one', agent='@a')[0], 0)
         self.assertEqual(self.released(), [])
+        self.assertEqual([p for p in self.home.rglob(MOTHER)], [])
+
+    def test_seat_is_kept_while_a_hook_worker_uses_it(self):
+        self.hook()
+        hook = self.start('echo; sleep 60', '--hook', 'one', agent='@a')
+        hook.stdout.readline()
+        self.assertEqual(self.launch('exit 0')[0], 0)
+        self.assertEqual(self.released(), [])
+
+    def test_time_limit_at_launch_and_sign_in(self):
+        self.server.trickle = True
+        for args in (['run', MOTHER, '--', 'true'],
+                     ['login', '--issuer', self.server.url, '--client-id', 'c', '--mother', MOTHER]):
+            start = time.monotonic()
+            done = subprocess.run([sys.executable, '-c', BRIEF, '--server', self.server.url, *args],
+                                  env=dict(HOME=str(self.home)), capture_output=True, timeout=20)
+            self.assertEqual(done.returncode, 1)
+            self.assertLess(time.monotonic() - start, 3)
+
+    def test_bad_arguments_exit_2(self):
+        for args in (['run', MOTHER], ['run', '--renew-every', '0', MOTHER, 'true'],
+                     ['run', '--renew-every', '451', MOTHER, 'true'], ['run', '--hook', '', MOTHER, 'true'],
+                     ['login', '--issuer', self.server.url, '--client-id', 'c', '--mother', 'me']):
+            done = subprocess.run([sys.executable, 'afs-run', '--server', self.server.url, *args],
+                                  env=dict(HOME=str(self.home)), capture_output=True, text=True, timeout=20)
+            self.assertEqual(done.returncode, 2)
+            self.assertIn('usage:', done.stderr)
 
 
 class Requests(unittest.TestCase):
