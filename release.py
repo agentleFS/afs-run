@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Version and publish afs-run, for a maintainer or an agent they direct. Needs the GitHub CLI, signed in.
+"""Version and publish afs-run, for an admin of the repository or an agent they direct. Needs the GitHub CLI,
+signed in as them.
 
   release.py bump [patch|minor|major]     tag main with the next version
-  release.py publish [patch|minor|major]  the same if main has moved on, then sign and publish
+  release.py publish [patch|minor|major]  the same if main needs one, then sign and publish
 
 The latest vX.Y.Z tag is the version. Nothing in the code repeats it.
 """
@@ -14,12 +15,14 @@ import time
 
 REPO = 'agentleFS/afs-run'
 API = 'repos/' + REPO
-ASSETS = {'afs-run', 'SHA256SUMS', 'SHA256SUMS.sigstore'}
 WAIT, STEP = 600, 10
 
 
 def gh(*args):
-    done = subprocess.run(['gh', *args], capture_output=True, text=True)
+    try:
+        done = subprocess.run(['gh', *args], capture_output=True, text=True, timeout=60)
+    except subprocess.TimeoutExpired:
+        sys.exit('release: GitHub did not answer. Run this again to carry on.')
     if done.returncode:
         sys.exit('release: gh %s failed: %s' % (' '.join(args[:3]), done.stderr.strip()))
     return done.stdout
@@ -60,63 +63,69 @@ def tested(commit):
 
 
 def bump(size):
+    """Tag main, unless it already has a version at least this large a step above the code before it."""
     main = json.loads(gh('api', API + '/git/ref/heads/main'))['object']['sha']
-    known = versions()
-    if known and known[-1][1] == main:
-        print('main is already', name(known[-1][0]))
-        return name(known[-1][0])
     wait_for('the tests on main', lambda: tested(main))
-    tag = name(following(known[-1][0], size) if known else (0, 1, 0))
+    known = versions()
+    before = max((v for v, commit in known if commit != main), default=(0, 0, 0))
+    here = max((v for v, commit in known if commit == main), default=(0, 0, 0))
+    wanted = max(following(before, size), (0, 1, 0))
+    if here >= wanted:
+        print('main is already', name(here))
+        return name(here), main
     # Refused if the tag exists, so two people at once cannot both take a version.
-    gh('api', API + '/git/refs', '-f', 'ref=refs/tags/' + tag, '-f', 'sha=' + main)
-    print('tagged main at', main[:7], 'as', tag)
-    return tag
+    gh('api', API + '/git/refs', '-f', 'ref=refs/tags/' + name(wanted), '-f', 'sha=' + main)
+    print('tagged main at', main[:7], 'as', name(wanted))
+    return name(wanted), main
 
 
 def require_protection():
-    environments = json.loads(gh('api', API + '/environments'))['environments']
-    rules = [r['type'] for e in environments if e['name'] == 'release' for r in e['protection_rules']]
-    rulesets = json.loads(gh('api', API + '/rulesets'))
-    if 'required_reviewers' not in rules or not any(
-            r['target'] == 'tag' and r['enforcement'] == 'active' for r in rulesets):
-        sys.exit('release: not published. Version tags must be protected and the release environment must require '
-                 'a reviewer first (see README, Develop).')
+    """A moved tag would be signed as if it were the version, so no one may move or delete one."""
+    fixed = set()
+    for listed in json.loads(gh('api', API + '/rulesets')):
+        rules = json.loads(gh('api', API + '/rulesets/%d' % listed['id']))
+        names = (rules.get('conditions') or {}).get('ref_name', {})
+        if (rules['target'] == 'tag' and rules['enforcement'] == 'active' and not rules.get('bypass_actors')
+                and {'refs/tags/v*', '~ALL'} & set(names.get('include', [])) and not names.get('exclude')):
+            fixed |= {rule['type'] for rule in rules['rules']}
+    if not {'update', 'deletion'} <= fixed:
+        sys.exit('release: not published. First protect v* tags from being moved or deleted (see README, Develop).')
 
 
 def publish(size):
     require_protection()
-    tag = bump(size)
+    tag, commit = bump(size)
 
-    def release():
-        found = json.loads(gh('api', '--paginate', '--slurp', API + '/releases'))
-        return next((r for page in found for r in page if r['tag_name'] == tag), None)
+    def runs():
+        found = json.loads(gh('run', 'list', '-R', REPO, '--workflow', 'release.yml', '--branch', tag, '--event',
+                              'workflow_dispatch', '--json', 'databaseId,headSha,status,conclusion,url'))
+        return [run for run in found if run['headSha'] == commit]
 
-    def latest_run():
-        runs = json.loads(gh('run', 'list', '-R', REPO, '--workflow', 'release.yml', '--branch', tag, '--event',
-                             'workflow_dispatch', '--limit', '1', '--json', 'databaseId,status,conclusion,url'))
-        return runs[0] if runs else None
+    def published(run):
+        # A run on a branch named like the tag passes too, but skips the release job.
+        jobs = json.loads(gh('api', API + '/actions/runs/%d/jobs' % run['databaseId']))['jobs']
+        return any(job['name'] == 'release' and job['conclusion'] == 'success' for job in jobs)
 
-    earlier = None
-    if not release():
-        run = latest_run()
-        if not run or run['status'] == 'completed':
-            earlier = run and run['databaseId']
-            gh('workflow', 'run', 'release.yml', '-R', REPO, '--ref', tag)
-        print('A reviewer must approve signing', tag, 'at https://github.com/%s/actions' % REPO, flush=True)
+    def outcome(ignored=()):
+        """True once a run has published the tag, False if every run failed, None while that is not known."""
+        found = [run for run in runs() if run['databaseId'] not in ignored]
+        ended = [run for run in found if run['status'] == 'completed']
+        if any(run['conclusion'] == 'success' and published(run) for run in ended):
+            return True
+        return False if found and len(ended) == len(found) else None
 
     def signed():
-        run = latest_run()
-        # The new run takes a moment to be listed. Until then, do not judge it by the one before.
-        if run and run['databaseId'] != earlier and run['status'] == 'completed' and run['conclusion'] != 'success':
-            sys.exit('release: signing %s failed: %s' % (tag, run['url']))
-        return release()
+        done = outcome(earlier)
+        if done is False:
+            sys.exit('release: signing %s failed, see https://github.com/%s/actions' % (tag, REPO))
+        return done
 
-    found = wait_for('%s to be approved and signed' % tag, signed)
-    if {a['name'] for a in found['assets']} != ASSETS:
-        sys.exit('release: %s does not hold exactly the signed files. Not published.' % tag)
-    if found['draft']:
-        gh('release', 'edit', tag, '-R', REPO, '--draft=false', '--latest')
-    print('published', found['html_url'] if not found['draft'] else 'https://github.com/%s/releases/tag/%s' % (REPO, tag))
+    earlier = [run['databaseId'] for run in runs() if run['status'] == 'completed']
+    if not outcome():
+        if len(earlier) == len(runs()):
+            gh('workflow', 'run', 'release.yml', '-R', REPO, '--ref', 'refs/tags/' + tag)
+        wait_for('%s to be signed and published' % tag, signed)
+    print('published https://github.com/%s/releases/tag/%s' % (REPO, tag))
 
 
 if __name__ == '__main__':
