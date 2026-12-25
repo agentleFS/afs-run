@@ -1,5 +1,5 @@
 #!/usr/bin/python3 -I
-"""Device sign-in and supervised AgentleFS worker launch. POSIX, Python 3.11+."""
+"""Device sign-in and supervised AgentleFS worker launch. Linux, Python 3.11+. See SPEC.md."""
 import argparse
 import base64
 import datetime
@@ -172,12 +172,13 @@ def decode(part):
 
 def check_agent(server, token):
     # Shape and lifetime guards only. The resource server alone verifies signatures.
+    # The server's clock may be up to 60 seconds ahead of this machine's.
     header, payload, signature = token.split('.')
     claims = decode(payload)
     require(signature and decode(header)['typ'] == 'at+jwt' and claims['iss'] == claims['aud'] == server
             and claims['sub'] and claims['act']['sid'] and claims['afs_seat']
             and type(claims['iat']) is int and type(claims['exp']) is int
-            and 0 < claims['exp'] - claims['iat'] <= 900 and claims['iat'] <= time.time() < claims['exp'])
+            and 0 < claims['exp'] - claims['iat'] <= 900 and claims['iat'] - 60 <= time.time() < claims['exp'])
     return claims
 
 
@@ -280,7 +281,7 @@ def run(args):
             early_renewal = True
 
         signal.signal(signal.SIGUSR1, remember_renewal)
-        worker = subprocess.Popen(args.command, env=env, start_new_session=True)
+        worker = subprocess.Popen(args.command, env=env, start_new_session=True, umask=args.umask)
         try:
             for sig in shutdown:
                 signal.signal(sig, stop)
@@ -294,7 +295,8 @@ def run(args):
                 require(remaining > 0)
                 delay = remaining if args.hook else min(args.renew_every, max(1, remaining / 2), remaining)
                 if worker.poll() is not None:
-                    return worker.returncode
+                    # A negative code is the signal that ended the worker. Report it as a shell does.
+                    return worker.returncode if worker.returncode >= 0 else 128 - worker.returncode
                 event = signal.sigtimedwait(events, delay)
                 if event and event.si_signo == signal.SIGCHLD:
                     continue
@@ -346,7 +348,7 @@ def main():
         launch.add_argument('agent')
         launch.add_argument('command', nargs=argparse.REMAINDER)
     args = parser.parse_args()
-    os.umask(0o077)
+    args.umask = os.umask(0o077)  # Ours is private. The worker gets the caller's back.
     for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP, signal.SIGALRM):
         signal.signal(sig, stop)
     if args.action != 'delegate':

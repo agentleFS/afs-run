@@ -4,6 +4,9 @@ import os
 from pathlib import Path
 import runpy
 import secrets
+import signal
+import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -11,8 +14,8 @@ import unittest
 app = runpy.run_path('afs-run')
 
 
-def jwt(age=900):
-    now = int(time.time())
+def jwt(age=900, ahead=0):
+    now = int(time.time()) + ahead
     def part(value):
         return base64.urlsafe_b64encode(json.dumps(value).encode()).decode().rstrip('=')
     return '.'.join([part(dict(typ='at+jwt')), part(dict(
@@ -84,3 +87,38 @@ class Security(unittest.TestCase):
                 app['save'](path, jwt(-1))
                 with self.assertRaises(ValueError):
                     app['parent_token']('https://example.org')
+
+    def test_server_clock_may_be_slightly_ahead(self):
+        for ahead in (0, 2, 30, 55):
+            app['check_agent']('https://example.org', jwt(ahead=ahead))
+        for token in (jwt(ahead=120), jwt(ahead=-901), jwt(901, ahead=30)):
+            with self.assertRaises(ValueError):
+                app['check_agent']('https://example.org', token)
+
+
+# Runs main() in its own process, since it changes signal handlers, with the exchange replaced.
+LAUNCH = '''
+import os, runpy, sys, time
+app = runpy.run_path('afs-run')
+os.umask(0o027)
+app['run'].__globals__['acquire'] = lambda args: ('token', time.time() + 60, {'act': {}})
+sys.argv = ['afs-run', '--server', 'https://example.org', 'run', 'agent', '--', *sys.argv[1:]]
+sys.exit(app['main']())
+'''
+
+
+class Worker(unittest.TestCase):
+    def launch(self, script):
+        env = {k: v for k, v in os.environ.items() if not k.startswith('AFS_')}
+        return subprocess.run([sys.executable, '-c', LAUNCH, 'sh', '-c', script],
+                              env=env, capture_output=True, text=True, timeout=20)
+
+    def test_exit_status(self):
+        for code in (0, 7, 143):
+            self.assertEqual(self.launch('exit %d' % code).returncode, code)
+        for sig in (signal.SIGTERM, signal.SIGKILL, signal.SIGINT):
+            self.assertEqual(self.launch('kill -%d $$' % sig).returncode, 128 + sig)
+
+    def test_worker_keeps_callers_umask_and_token_file_stays_private(self):
+        result = self.launch('umask; stat -c %a "$AFS_TOKEN_FILE"')
+        self.assertEqual(result.stdout.split(), ['0027', '600'])

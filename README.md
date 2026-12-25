@@ -1,85 +1,66 @@
 # afs-run
 
-A Linux executable for trusted workers, using only the Python 3.11+ standard library.
-The executable is the source. Run `python3 -m unittest` to test it.
+Runs a command as an [AgentleFS](https://agentlefs.com) agent. It signs a machine in once,
+gives each worker its own short-lived credential, renews it, and stops the worker when
+renewal is refused.
 
-## Before deployment
+One file, using only the Python standard library. **Linux only**, Python 3.11 or later.
 
-AgentleFS #48 serves RFC 8693 at `/oauth/token`. It accepts verified provider
-sign-ins and agent JWTs. It does **not** ship a device issuer or rotating machine
-sessions. Deployment needs a registered public client, RFC 8414 metadata at the
-issuer origin, same-origin RFC 8628 endpoints and approval page, and rotating
-refresh tokens. Access tokens must be accepted for this resource and keep the
-same session id through rotation. Confirm the issuer, allowed reach, revocation
-and isolation with the operator before enabling this. Never substitute a personal
-sign-in or copy a machine login to another machine.
+> **Not ready for use.** There is no release yet, and `login` needs a sign-in issuer that
+> supports the device flow and rotating refresh tokens. AgentleFS does not offer one yet.
+
+- [SPEC.md](SPEC.md): the protocol, the worker contract and storage.
+- [SECURITY.md](SECURITY.md): the trust boundary, and how to report a vulnerability.
 
 ## Usage
 
-Supply the trusted origins and public client id provided by your operator.
-Only HTTPS is accepted except for tests on 127.0.0.1.
+Your operator supplies the server, the issuer and the public client id.
 
 ```sh
-afs-run --server "$resource" login --issuer "$issuer" --client-id "$client" --mother "$mother_id"
-afs-run --server "$resource" run "$mother_id" -- mother-command
-# From inside mother-command, once per worker:
-afs-run --server "$resource" delegate "$worker_id" -- worker --flag
-# Separately, for a credential already prepared by a plugin hook:
-afs-run --server "$resource" run --hook "$subagent_id" @reviewer -- worker
+# Once per machine: sign in, bound to one agent, the "mother".
+afs-run --server "$server" login --issuer "$issuer" --client-id "$client" --mother "$mother_id"
+
+# Run a command as the mother.
+afs-run --server "$server" run "$mother_id" -- mother-command
+
+# From inside mother-command: run each worker as its own agent.
+afs-run --server "$server" delegate "$worker_id" -- worker --flag
+
+# Or use a credential an AgentleFS plugin hook has already prepared.
+afs-run --server "$server" run --hook "$subagent_id" @reviewer -- worker
 ```
 
-Create the mother in the project and use its permanent agent UUID as
-`mother_id`. Complete the device code once. The launcher binds the stored
-session to that UUID locally. An older unbound login needs a fresh sign-in.
-To start another project with a different mother on this resource, sign in again.
+Create the mother in your project and use its permanent UUID as `mother_id`. One sign-in is
+kept per server, so using a different mother means signing in again. Do not copy a sign-in
+to another machine.
 
-Have the mother create a **different agent under each ordinary work folder**
-and use the returned agent id as `worker_id`. Use a fresh agent without extra
-grants. The server grants access at creation and checks the full actor chain.
-Each worker has its own home and its grants, capped by the mother and the
-person. Delegation cannot narrow an existing agent's broader grants by naming
-a directory. Do not create workers at the project root for sibling-only work.
+Give each worker a **new agent, made in its own work folder**, with no extra grants. A worker
+can reach what its agent was granted, capped by the mother and the person. `delegate` does
+not narrow an agent that already has wider grants.
 
-`delegate` reopens the parent's private token file on each exchange and checks
-the parent identity, session and seat. It never reads the machine session.
-It fails closed when the parent token expires or disappears. The child's
-environment replaces both token variables with its own credentials. Keep
-launchers attached to their parent process group for shutdown propagation.
+A worker that runs for more than a few minutes must reopen `AFS_TOKEN_FILE` for each call.
+`AFS_TOKEN` is only the first token. If a refresh is lost in a crash, sign in again.
 
-### Trust boundary
+## Install
 
-V1 defers broker and proxy isolation. The launcher checks the mother binding.
-The issuer must independently enforce any
-machine-level limit on a stolen credential.
+Once a release is published, check out its tag and run:
 
-Login stores one session per resource in
-`~/.afs-run` (0700, files 0600). Launchers serialize refresh and replace the
-file atomically. If rotation fails or a crash loses the response, sign in again.
-These files are plaintext. Unix permissions protect against other users only.
-A worker running under your account can read them. Treat it as trusted with your
-full reach (decision 0022). Never run untrusted code or pass other secrets via
-the inherited environment. This supervisor is not a sandbox.
+```sh
+sh install.sh vX.Y.Z
+```
 
-Each run exchanges separately. `AFS_TOKEN` is the initial agent JWT only.
-Long-running workers must reopen `AFS_TOKEN_FILE` for each call (raw JWT).
-The supervisor exchanges again every 300 seconds or halfway to expiry, whichever
-comes first. `--renew-every SECONDS` sets the interval cap (1–450). Send SIGUSR1 to request immediate renewal in run or delegate mode. It kills the
-worker process group on refusal, failed renewal or interruption. Workers escaping
-the group or a supervisor killed with SIGKILL are outside this guarantee.
-Hook mode reads the plugin's prepared agent file and checks it with the server.
-It stops at expiry because the hook gives no authority to renew.
+This needs curl, GNU coreutils, cmp and cosign 3. It checks the signature and the checksum
+before replacing `~/.local/bin/afs-run`.
 
-## Releases and installation
+## Develop
 
-A maintainer must accept GitHub Actions OIDC and Sigstore's public transparency
-log as the signing trust root, protect version tags and restrict the release
-environment to approved reviewers. Run Test and sign manually on a reviewed
-`vX.Y.Z` tag. It creates a draft with the executable, checksums and keyless
-signature bundle. Publication is a separate human action. No private signing
-key is stored. A compromised authorized workflow can sign malicious code.
+The executable is the source. Run the tests on Linux with `python3 -m unittest`.
 
-After publication, check out the trusted tag and run `sh install.sh vX.Y.Z`
-with curl, GNU coreutils, cmp and cosign 3 installed. The installer pins the
-workflow identity and tag, verifies the signed manifest and compares the entire
-checksum line before replacing `~/.local/bin/afs-run`. The AgentleFS take-a-shift
-skill pins the bootstrap script for one-command installation.
+To release, a maintainer runs **Test and sign** on a reviewed `vX.Y.Z` tag. It creates a
+signed draft, which a person then publishes. Signing uses GitHub Actions OIDC and Sigstore's
+public transparency log, so no signing key is stored. Before the first release, version tags
+must be protected and the `release` environment must require a reviewer.
+
+## License
+
+[MIT](LICENSE)
