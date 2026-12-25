@@ -56,10 +56,16 @@ before replacing `~/.local/bin/afs-run`.
 
 The executable is the source. Run the tests on Linux with `python3 -m unittest`.
 
-To release, a maintainer runs **Test and sign** on a reviewed `vX.Y.Z` tag. It creates a
-signed draft, which a person then publishes. Signing uses GitHub Actions OIDC and Sigstore's
-public transparency log, so no signing key is stored. Before the first release, version tags
-must be protected and the `release` environment must require a reviewer.
+The latest `vX.Y.Z` tag is the version. With the GitHub CLI signed in, a maintainer runs:
+
+```sh
+python3 release.py bump      # tag main with the next version, once its tests pass
+python3 release.py publish   # the same if main has changed, then sign and publish
+```
+
+Add `minor` or `major` for a larger step. A reviewer approves each signing. It uses GitHub Actions OIDC and
+Sigstore's public transparency log, so no signing key is stored. `publish` refuses to run until version tags
+are protected and the `release` environment requires a reviewer.
 
 ## License
 
