@@ -60,13 +60,14 @@ The latest `vX.Y.Z` tag is the version. With the GitHub CLI signed in, a maintai
 
 ```sh
 python3 release.py bump      # tag main with the next version, once its tests pass
-python3 release.py publish   # the same if main has changed, then sign and publish
+python3 release.py publish   # the same if main needs one, then sign and publish
 ```
 
 Add `minor` or `major` for a larger step. The workflow signs with GitHub Actions OIDC and Sigstore's public
-transparency log, so no signing key is stored, and publishes the files it signed. Only the repository's admins
-may merge to `main` or create a `v*` tag, and no one may move or delete one. `publish` refuses to run while a
-version tag could be moved or deleted.
+transparency log, so no signing key is stored, and publishes the files it signed. Before
+the first release, set the repository so that only its admins can merge to `main` or create a `v*` tag, no one
+can move or delete one, and releases are immutable. `publish` checks the last two and refuses to run without
+them. Anyone with write access can publish a release page by hand, so give it to no one else.
 
 ## License
 

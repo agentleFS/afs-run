@@ -25,6 +25,8 @@ jobs:
     needs: test
     if: github.event_name == 'workflow_dispatch' && startsWith(github.ref, 'refs/tags/v') && github.repository == 'agentleFS/afs-run'
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    concurrency: release-${{ github.ref }}
     permissions:
       contents: write
       id-token: write

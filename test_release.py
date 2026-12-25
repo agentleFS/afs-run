@@ -17,14 +17,15 @@ def ruleset(**changes):
 
 
 def run(number, status='completed', conclusion='success', commit=MAIN, job='success'):
-    return dict(databaseId=number, status=status, conclusion=conclusion, headSha=commit, url='run', job=job)
+    return dict(databaseId=number, status=status, conclusion=conclusion, headSha=commit, job=job)
 
 
 class GitHub:
     """Answers the gh commands release.py sends, and keeps the changes it asks for."""
 
-    def __init__(self, tags=(), tests='success', rulesets=None, runs=(), after=None):
-        self.tags, self.tests, self.runs = dict(tags), tests, list(runs)
+    def __init__(self, tags=(), tests='success', rulesets=None, runs=(), after=None, immutable=True):
+        self.tags, self.tests, self.runs, self.immutable = dict(tags), tests, list(runs), immutable
+        self.main, self.released = MAIN, True
         self.rulesets = [ruleset()] if rulesets is None else rulesets
         self.after = [[run(50)]] if after is None else after  # What is listed at each look, once signing starts.
         self.changes, self.started = [], 0
@@ -40,7 +41,7 @@ class GitHub:
         elif '-f' in a:
             tag = a[a.index('-f') + 1].rsplit('/', 1)[1]
             assert tag not in self.tags
-            self.tags[tag] = MAIN
+            self.tags[tag] = a[-1].removeprefix('sha=')
         elif '--jq' in a:
             return ''.join('%s %s\n' % t for t in self.tags.items())
         else:
@@ -50,11 +51,18 @@ class GitHub:
 
     def read(self, path):
         if path == '/git/ref/heads/main':
-            return dict(object=dict(sha=MAIN))
+            return dict(object=dict(sha=self.main))
         if path == '/commits/%s/check-runs?check_name=test' % MAIN:
             done = self.tests in ('success', 'failure')
             return dict(check_runs=[] if not self.tests else [
                 dict(status='completed' if done else 'in_progress', conclusion=self.tests if done else None)])
+        if path == '/immutable-releases':
+            return dict(enabled=self.immutable)
+        if path.startswith('/releases/tags/'):
+            if not self.released:
+                raise SystemExit('release: gh api failed: Not Found')
+            assert path.rsplit('/', 1)[1] in self.tags
+            return dict(html_url='url')
         if path == '/rulesets':
             return [dict(id=r['id']) for r in self.rulesets]
         if path.startswith('/rulesets/'):
@@ -94,18 +102,33 @@ class Release(unittest.TestCase):
             self.assertEqual(set(github.tags) - set(tags), expected)
             self.assertEqual(self.on(github, 'bump').tags, github.tags)
 
-    def test_a_version_taken_while_waiting_for_the_tests_is_seen(self):
-        github = GitHub({'v0.1.0': 'a'}, tests='running')
-        read = github.read
+    def test_what_others_do_while_the_tests_run_is_seen(self):
+        for moved in (False, True):
+            github = GitHub({'v0.1.0': 'a'}, tests='running')
+            read = github.read
 
-        def later(path):
-            found = read(path)
-            if 'check-runs' in path:
-                github.tests = 'success'
-                github.tags['v0.2.0'] = 'b'
-            return found
-        github.read = later
-        self.assertIn('v0.2.1', self.on(github, 'bump').tags)
+            def later(path):
+                found = read(path)
+                if 'check-runs' in path:
+                    github.tests = 'success'
+                    github.tags['v0.2.0'] = 'b'
+                    github.main = 'b' if moved else MAIN
+                return found
+            github.read = later
+            if moved:  # Older code must not get a higher version than the newer code just tagged.
+                self.assertIn('moved', self.refused(github, 'bump'))
+                self.assertEqual(github.changes, [])
+            else:
+                self.assertEqual(self.on(github, 'bump').tags.get('v0.2.1'), MAIN)
+
+    def test_a_failed_test_in_the_signing_run_does_not_block_a_retry(self):
+        github = GitHub({'v0.1.0': MAIN}, tests='failure', runs=[run(1, conclusion='failure', job='skipped')])
+        self.assertEqual(self.on(github, 'publish').started, 1)
+
+    def test_a_release_deleted_since_is_not_reported_as_published(self):
+        github = GitHub({'v0.1.0': MAIN}, runs=[run(1)])
+        github.released = False
+        self.refused(github)
 
     def test_nothing_is_tagged_unless_main_passed_its_tests(self):
         for tests in ('failure', 'running', None):
@@ -147,12 +170,24 @@ class Release(unittest.TestCase):
             return dict(ref_name=dict(include=include, exclude=exclude))
         for rulesets in ([], [ruleset(target='branch')], [ruleset(enforcement='disabled')],
                          [ruleset(enforcement='evaluate')], [ruleset(bypass_actors=[dict(actor_id=5)])],
+                         [{k: v for k, v in ruleset().items() if k != 'bypass_actors'}],
                          [ruleset(rules=[dict(type='creation'), dict(type='deletion')])],
                          [ruleset(conditions=names('refs/tags/nightly*'))],
                          [ruleset(conditions=names('refs/tags/v*', exclude=['refs/tags/v1*']))]):
             github = GitHub(rulesets=rulesets)
             self.assertIn('protect', self.refused(github))
             self.assertEqual(github.changes, [])
+
+    def test_publish_changes_nothing_while_released_files_can_change(self):
+        github = GitHub(immutable=False)
+        self.assertIn('immutable', self.refused(github))
+        self.assertEqual(github.changes, [])
+
+    def test_protection_may_come_from_several_rulesets(self):
+        everything = dict(ref_name=dict(include=['~ALL'], exclude=[]))
+        github = GitHub(rulesets=[ruleset(rules=[dict(type='update')]),
+                                  ruleset(id=2, rules=[dict(type='deletion')], conditions=everything)])
+        self.assertEqual(self.on(github, 'publish').started, 1)
 
     def test_a_github_that_fails_or_never_answers_stops_it(self):
         for result in (dict(side_effect=subprocess.TimeoutExpired('gh', 60)),

@@ -62,17 +62,29 @@ def tested(commit):
     return bool(runs) and all(run['status'] == 'completed' for run in runs)
 
 
-def bump(size):
-    """Tag main, unless it already has a version at least this large a step above the code before it."""
-    main = json.loads(gh('api', API + '/git/ref/heads/main'))['object']['sha']
-    wait_for('the tests on main', lambda: tested(main))
+def head():
+    return json.loads(gh('api', API + '/git/ref/heads/main'))['object']['sha']
+
+
+def plan(main, size):
+    """The version main has, and the one it should have: the step asked for above the code before it."""
     known = versions()
     before = max((v for v, commit in known if commit != main), default=(0, 0, 0))
     here = max((v for v, commit in known if commit == main), default=(0, 0, 0))
-    wanted = max(following(before, size), (0, 1, 0))
-    if here >= wanted:
+    return here, max(here, following(before, size), (0, 1, 0))
+
+
+def bump(size):
+    main = head()
+    here, wanted = plan(main, size)
+    if here == wanted:
         print('main is already', name(here))
         return name(here), main
+    wait_for('the tests on main', lambda: tested(main))
+    # Others may have merged or tagged meanwhile. Older code must not get the higher version.
+    if head() != main:
+        sys.exit('release: main has moved on. Nothing was tagged. Run this again.')
+    wanted = plan(main, size)[1]
     # Refused if the tag exists, so two people at once cannot both take a version.
     gh('api', API + '/git/refs', '-f', 'ref=refs/tags/' + name(wanted), '-f', 'sha=' + main)
     print('tagged main at', main[:7], 'as', name(wanted))
@@ -80,16 +92,19 @@ def bump(size):
 
 
 def require_protection():
-    """A moved tag would be signed as if it were the version, so no one may move or delete one."""
+    """A moved tag would be signed as if it were the version, and changed files taken for the signed ones."""
     fixed = set()
     for listed in json.loads(gh('api', API + '/rulesets')):
         rules = json.loads(gh('api', API + '/rulesets/%d' % listed['id']))
         names = (rules.get('conditions') or {}).get('ref_name', {})
-        if (rules['target'] == 'tag' and rules['enforcement'] == 'active' and not rules.get('bypass_actors')
+        if (rules['target'] == 'tag' and rules['enforcement'] == 'active'
+                and rules.get('bypass_actors') == []  # Left out when the caller may not see it.
                 and {'refs/tags/v*', '~ALL'} & set(names.get('include', [])) and not names.get('exclude')):
             fixed |= {rule['type'] for rule in rules['rules']}
     if not {'update', 'deletion'} <= fixed:
         sys.exit('release: not published. First protect v* tags from being moved or deleted (see README, Develop).')
+    if not json.loads(gh('api', API + '/immutable-releases'))['enabled']:
+        sys.exit('release: not published. First turn on immutable releases (see README, Develop).')
 
 
 def publish(size):
@@ -98,7 +113,7 @@ def publish(size):
 
     def runs():
         found = json.loads(gh('run', 'list', '-R', REPO, '--workflow', 'release.yml', '--branch', tag, '--event',
-                              'workflow_dispatch', '--json', 'databaseId,headSha,status,conclusion,url'))
+                              'workflow_dispatch', '--json', 'databaseId,headSha,status,conclusion'))
         return [run for run in found if run['headSha'] == commit]
 
     def published(run):
@@ -125,7 +140,8 @@ def publish(size):
         if len(earlier) == len(runs()):
             gh('workflow', 'run', 'release.yml', '-R', REPO, '--ref', 'refs/tags/' + tag)
         wait_for('%s to be signed and published' % tag, signed)
-    print('published https://github.com/%s/releases/tag/%s' % (REPO, tag))
+    # Fails if the release has been deleted since.
+    print('published', json.loads(gh('api', API + '/releases/tags/' + tag))['html_url'])
 
 
 if __name__ == '__main__':
