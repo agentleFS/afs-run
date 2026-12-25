@@ -8,16 +8,20 @@ import fcntl
 import hashlib
 import http.client
 import json
+import math
 import os
 from pathlib import Path
+import queue
 import random
 import re
 import signal
+import socket
 import ssl
 import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from urllib.parse import urlencode, urlsplit
 
@@ -30,12 +34,8 @@ STOPS = (signal.SIGTERM, signal.SIGHUP, signal.SIGINT)
 stopping = False
 
 
-# Raised by signal handlers. Not Exceptions, so no library's error handling can swallow them.
+# Raised by the stop handler. Not an Exception, so no library's error handling can swallow it.
 class Stop(BaseException):
-    pass
-
-
-class Expired(BaseException):
     pass
 
 
@@ -49,30 +49,11 @@ class Transient(Exception):
 
 def stop(*_):
     # Only the first signal raises, so a second one cannot interrupt the cleanup the first began.
-    # The exception can be lost: a time limit that ends in the same instant replaces it, and a finalizer
-    # swallows it. `stopping` cannot, so every loop checks it before going on.
+    # A finalizer can swallow the exception. It cannot undo `stopping`, so every loop checks that too.
     global stopping
     if not stopping:
         stopping = True
         raise Stop()
-
-
-def expire(*_):
-    raise Expired()
-
-
-@contextlib.contextmanager
-def within(seconds):
-    # A total time limit. Inside another limit, whichever ends first holds.
-    signal.signal(signal.SIGALRM, expire)
-    outer = signal.getitimer(signal.ITIMER_REAL)[0]
-    started = time.monotonic()
-    signal.setitimer(signal.ITIMER_REAL, max(0.001, min(seconds, outer or seconds)))
-    try:
-        yield
-    finally:
-        left = outer and max(0.001, outer - (time.monotonic() - started))
-        signal.setitimer(signal.ITIMER_REAL, left)
 
 
 def require(ok):
@@ -87,7 +68,7 @@ def origin(url):
     return url
 
 
-def request(base, url, form=None, polling=False, bearer=None, limit=65536):
+def request(base, url, form=None, polling=False, bearer=None, limit=65536, before=math.inf):
     # Direct connection to the pinned origin. Never replay a POST through redirects.
     require(url.startswith(base + '/') and url.isprintable())
     source = urlsplit(origin(base))
@@ -102,30 +83,57 @@ def request(base, url, form=None, polling=False, bearer=None, limit=65536):
     else:
         message = ('POST', path, urlencode(form), {'Content-Type': 'application/x-www-form-urlencoded'})
         require(len(message[2]) <= 16384)
-    sent = False
-    try:
-        with within(REQUEST_SECONDS):
-            conn.connect()
-            sent = True
-            conn.request(*message)
-            res = conn.getresponse()
-            if res.status == 429 or res.status >= 500:
-                raise Transient(sent)
-            require(res.status == 200 or (polling and res.status == 400))
-            body = res.read(limit + 1)
-    except ssl.SSLCertVerificationError:
-        raise ValueError() from None
-    except (OSError, http.client.HTTPException, Expired):
-        raise Transient(sent) from None
-    finally:
-        conn.close()
+    status, body = exchange(conn, message, limit, min(REQUEST_SECONDS, before - time.monotonic()))
+    require(status == 200 or (polling and status == 400))
     require(len(body) <= limit)
     response = json.loads(body)
-    if res.status == 400:
+    if status == 400:
         require(response['error'] in ('authorization_pending', 'slow_down'))
     else:
         require('error' not in response)
     return response
+
+
+def exchange(conn, message, limit, seconds):
+    # The network runs in a thread, and we stop waiting for it at the time limit or on a stop. Neither can
+    # interrupt a name lookup, and a time limit raised by a signal can land in the middle of anything.
+    lock, answer = threading.Lock(), queue.SimpleQueue()
+    sent, abandoned, sock = False, False, None
+
+    def work():
+        nonlocal sent, sock
+        signal.pthread_sigmask(signal.SIG_BLOCK, signal.valid_signals())
+        try:
+            conn.connect()
+            with lock:
+                if abandoned:
+                    return  # Reported as not sent, so it must not be.
+                sent, sock = True, conn.sock
+            conn.request(*message)
+            res = conn.getresponse()
+            answer.put((res.status, res.read(limit + 1)))
+        except Exception as failure:
+            answer.put(failure)
+        finally:
+            conn.close()
+
+    threading.Thread(target=work, daemon=True).start()
+    try:
+        result = answer.get(timeout=max(0, seconds))
+    except queue.Empty:
+        result = None
+    finally:
+        with lock:
+            abandoned = True
+            if sock:
+                # Ends a thread still reading. The plain method, since TLS state belongs to that thread.
+                with contextlib.suppress(OSError):
+                    socket.socket.shutdown(sock, socket.SHUT_RDWR)
+    if isinstance(result, ssl.SSLCertVerificationError):
+        raise ValueError()
+    if isinstance(result, tuple) and result[0] != 429 and result[0] < 500:
+        return result
+    raise Transient(sent)
 
 
 def private(folder):
@@ -202,14 +210,14 @@ def storage(server):
     return directory
 
 
-def subject(args):
+def subject(args, before=math.inf):
     directory = storage(args.server)
     path = directory / 'session'
     fresh = login(args) if args.action == 'login' else None
     # Lock just this resource's directory, not an inode that rotation replaces. Re-read inside the lock.
     fd = os.open(directory, os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
-        deadline = time.monotonic() + 10
+        deadline = min(time.monotonic() + 10, before)
         while True:
             try:
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -227,7 +235,7 @@ def subject(args):
         if state['until'] <= started + 30:
             try:
                 reply = request(state['issuer'], state['endpoint'], dict(
-                    grant_type='refresh_token', client_id=state['client'], refresh_token=state['refresh']))
+                    grant_type='refresh_token', client_id=state['client'], refresh_token=state['refresh']), before=before)
             except Transient as failure:
                 # The refresh token rotates on use. If it may have arrived, sending it again could look like theft.
                 require(not failure.sent)
@@ -285,7 +293,7 @@ def parent_token(server):
     return token
 
 
-def acquire(args):
+def acquire(args, before=math.inf):
     if args.hook is not None:
         data = Path(os.getenv('CLAUDE_PLUGIN_DATA') or Path.home() / '.afs') / 'agents'
         private(data)
@@ -295,7 +303,7 @@ def acquire(args):
         token = kept['access_token']
         claims = check_agent(args.server, token)
         require(time.time() < until)
-        me = request(args.server, args.server + '/api/whoami', bearer=token)['me']
+        me = request(args.server, args.server + '/api/whoami', bearer=token, before=before)['me']
         require(me['kind'] == 'agent' and me['id'] == claims['sub'])
         return token, min(until, claims['exp']), claims
 
@@ -303,12 +311,12 @@ def acquire(args):
         driver = parent_token(args.server)
         forbidden = (driver, os.environ['AFS_TOKEN'])
     else:
-        state = subject(args)
+        state = subject(args, before)
         driver = state['access']
         forbidden = (driver, state['refresh'])
     started = time.time()
     response = request(args.server, args.server + '/oauth/token', dict(
-        grant_type=EXCHANGE, subject_token_type=ACCESS, subject_token=driver, agent=args.agent))
+        grant_type=EXCHANGE, subject_token_type=ACCESS, subject_token=driver, agent=args.agent), before=before)
     token = agent_token(args.server, response, forbidden)
     claims = check_agent(args.server, token)
     if args.action == 'delegate':
@@ -326,9 +334,16 @@ def share_seat(server, agent):
     folder = storage(server) / 'agents'
     private(folder)
     path = folder / agent
+    deadline = time.monotonic() + 30
     while True:
         fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
-        fcntl.flock(fd, fcntl.LOCK_SH)
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                require(time.monotonic() < deadline)
+                time.sleep(0.05)
         try:
             if path.stat().st_ino == os.fstat(fd).st_ino:
                 return path, fd
@@ -337,22 +352,24 @@ def share_seat(server, agent):
         os.close(fd)  # The last one out removed this file while we waited. Take the new one.
 
 
-def give_back_tasks(server, token):
+def give_back_tasks(server, token, before):
     page = dict(target='me', mark=False)
     for _ in range(10):
-        reply = request(server, server + '/api/fetch', page, bearer=token, limit=1 << 24)
+        reply = request(server, server + '/api/fetch', page, bearer=token, limit=1 << 24, before=before)
         for row in reply['my_rows']:
             for claim in row.get('claims', ()):
+                if time.monotonic() >= before:
+                    return
                 ask = dict(action='release', target=row['thing']['id'], claim_number=claim['claim_number'])
                 # A reason is posted as a comment. Where that is refused, release without one.
                 for reason in (dict(reason='The worker stopped before finishing this task.'), {}):
                     try:
-                        request(server, server + '/api/claim', dict(ask, **reason), bearer=token)
+                        request(server, server + '/api/claim', dict(ask, **reason), bearer=token, before=before)
                         break
                     except ValueError:
                         pass
                     except Transient:
-                        break  # Go on to the next. The time limit bounds them all.
+                        break  # Go on to the next, while there is time.
         if 'my_rows_more' not in reply:
             return
         page = dict(target='me', page_token=reply['my_rows_more'])
@@ -373,17 +390,14 @@ def give_back(server, token):
     # Best effort, once the worker is dead. What cannot be given back lapses on the server.
     claims = decode(token.split('.')[1])
 
-    def seat():
+    def give_back_seat(server, token, before):
         request(server, server + '/api/claim', dict(
-            action='release', target=claims['sub'], claim_number=claims['afs_seat']), bearer=token)
+            action='release', target=claims['sub'], claim_number=claims['afs_seat']), bearer=token, before=before)
 
     # The seat goes last, since the token dies with it, and is tried whatever became of the tasks.
-    for work, seconds in ((lambda: give_back_tasks(server, token), 4), (seat, 2)):
-        try:
-            with within(seconds):
-                work()
-        except (Exception, Expired):
-            pass
+    for work, seconds in ((give_back_tasks, 4), (give_back_seat, 2)):
+        with contextlib.suppress(Exception):
+            work(server, token, time.monotonic() + seconds)
 
 
 def shutdown_grace(actor):
@@ -400,8 +414,7 @@ def run(args):
     # Lock before the exchange that takes the seat, so no other launch gives it back in between.
     agent = args.agent if UUID.fullmatch(args.agent) else acquire(args)[2]['sub']
     require(UUID.fullmatch(agent))
-    with within(30):
-        path, fd = share_seat(args.server, agent)
+    path, fd = share_seat(args.server, agent)
     args.token = None
     try:
         token, until, initial = acquire(args)
@@ -459,8 +472,7 @@ def supervise(args, token, until, initial):
                 require(not args.hook)
                 try:
                     # Bound even a stalled connection or a contended refresh lock.
-                    with within(until - time.time()):
-                        fresh, expiry, current = acquire(args)
+                    fresh, expiry, current = acquire(args, time.monotonic() + until - time.time())
                 except Transient:
                     failures += 1
                     continue
@@ -541,6 +553,6 @@ def main():
 if __name__ == '__main__':
     try:
         sys.exit(main())
-    except (Exception, Stop, Expired):
+    except (Exception, Stop):
         # HTTP bodies, JWTs, form fields and exception messages can all carry credentials.
         sys.exit('afs-run: authorization or worker failed. Check sign-in, private storage and seat.')

@@ -20,8 +20,6 @@ the server's to define; this describes only what the client relies on.
 - Every request goes directly to its origin. Redirects and proxy variables are not
   followed. Each network step may take 5 seconds and a whole request 10. A response over 64
   KiB is refused (16 MiB when listing tasks), as is a token request form over 16 KiB.
-- A name lookup cannot be interrupted. A stalled resolver can hold up any time limit here,
-  and a stop, until it gives up.
 
 ## Machine sign-in (`login`)
 

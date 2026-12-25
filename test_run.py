@@ -196,7 +196,7 @@ def alive(pid):
 HANG = '''
 import os, runpy, socket, sys, time
 app = runpy.run_path('afs-run')
-real, count = socket.create_connection, 0
+real, count = socket.getaddrinfo, 0
 class Slow(socket.socket):
     def connect(self, address):
         if address[1] == 1:
@@ -204,19 +204,14 @@ class Slow(socket.socket):
             time.sleep(4)
             raise TimeoutError()
         super().connect(address)
-def connect(address, *args, **kwargs):
+def lookup(*args, **kwargs):
     global count
     count += 1
-    if count != 2:
-        return real(address, *args, **kwargs)
-    lookup, plain = socket.getaddrinfo, socket.socket
-    entry = lambda port: (socket.AF_INET, socket.SOCK_STREAM, 6, '', (address[0], port))
-    socket.getaddrinfo, socket.socket = lambda *_: [entry(1), entry(address[1])], Slow
-    try:
-        return real(address, *args, **kwargs)
-    finally:
-        socket.getaddrinfo, socket.socket = lookup, plain
-socket.create_connection = connect
+    found = real(*args, **kwargs)
+    if count == 2:
+        found.insert(0, (*found[0][:4], (found[0][4][0], 1)))
+    return found
+socket.getaddrinfo, socket.socket = lookup, Slow
 sys.exit(app['main']())
 '''
 
@@ -225,7 +220,7 @@ sys.exit(app['main']())
 # Signals wait until it returns, then the handlers run together. They are let in from C, as they would be there:
 # signal.pthread_sigmask would run the handlers itself.
 LOOKUP = '''
-import ctypes, os, runpy, signal, socket, sys, time
+import ctypes, functools, operator, os, runpy, signal, socket, sys, time
 app = runpy.run_path('afs-run')
 app['run'].__globals__['REQUEST_SECONDS'] = 0.5
 real, count = socket.getaddrinfo, 0
@@ -236,11 +231,15 @@ def lookup(*args, **kwargs):
         held = {signal.SIGINT, signal.SIGHUP, signal.SIGTERM, signal.SIGALRM}
         signal.pthread_sigmask(signal.SIG_BLOCK, held)
         open(os.environ['MARK'], 'w').close()
-        time.sleep(1)
+        time.sleep(float(os.environ.get('HOLD', 1)))
         libc, signals = ctypes.CDLL(None), ctypes.create_string_buffer(128)
         for sig in held:
             libc.sigaddset(signals, int(sig))
-        libc.pthread_sigmask(int(signal.SIG_UNBLOCK), signals, None)
+        steps = [functools.partial(libc.pthread_sigmask, int(signal.SIG_UNBLOCK), signals, None)]
+        if 'FAIL' in os.environ:
+            # An OSError straight from C, as gaierror is, with no Python code run since the signals came in.
+            steps.append(functools.partial(os.rmdir, '/missing'))
+        list(map(operator.call, steps))
     return real(*args, **kwargs)
 socket.getaddrinfo = lookup
 sys.exit(app['main']())
@@ -352,6 +351,20 @@ class Worker(unittest.TestCase):
             self.assertEqual(process.wait(timeout=4), 1)
             self.assertTrue(self.gone(pid))
 
+    def test_worker_dies_when_a_failed_lookup_outlasts_its_token(self):
+        self.server.lifetime = 4
+        self.server.exchanges = [200] + [503] * 50
+        process = self.start('trap "" TERM; echo $$; while :; do sleep 1; done', '--renew-every', '1',
+                             program=('-c', LOOKUP), MARK=str(self.home / 'mark'), HOLD='4', FAIL='1')
+        pid = int(process.stdout.readline())
+        self.assertEqual(process.wait(timeout=9), 1)
+        self.assertTrue(self.gone(pid))
+
+    def test_renewed_worker_outlives_a_failed_lookup(self):
+        self.server.lifetime = 5
+        self.assertEqual(self.launch('sleep 8; echo done', '--renew-every', '1', program=('-c', LOOKUP),
+                                     MARK=str(self.home / 'mark'), FAIL='1'), (0, 'done\n'))
+
     def test_stop_signals_together(self):
         stops = [signal.SIGTERM, signal.SIGHUP, signal.SIGINT]
         for turn in range(15):
@@ -402,9 +415,9 @@ class Worker(unittest.TestCase):
         self.assertEqual(process.wait(timeout=5), 1)
 
     def test_machine_refresh_is_not_repeated(self):
-        self.sign_in(valid=31.5)
+        self.sign_in(valid=34)
         self.server.refresh = 503
-        self.assertEqual(self.launch('echo up; sleep 60', '--renew-every', '2'), (1, 'up\n'))
+        self.assertEqual(self.launch('echo up; sleep 60', '--renew-every', '5'), (1, 'up\n'))
         self.assertEqual(len(self.server.paths('/refresh')), 1)
 
     # Giving back (AgentleFS 880)
@@ -496,6 +509,7 @@ class Worker(unittest.TestCase):
                                   env=dict(HOME=str(self.home)), capture_output=True, timeout=20)
             self.assertEqual(done.returncode, 1)
             self.assertLess(time.monotonic() - start, 3)
+            self.assertGreater(time.monotonic() - start, 0.5)
 
     def test_bad_arguments_exit_2(self):
         for args in (['run', MOTHER], ['run', '--renew-every', '0', MOTHER, 'true'],
@@ -533,6 +547,27 @@ class Requests(unittest.TestCase):
         start = time.monotonic()
         self.assertTrue(self.failure(trickle).sent)
         self.assertLess(time.monotonic() - start, 2)
+
+    def test_a_request_given_up_on_is_never_sent(self):
+        # Else a refresh reported as not sent, and so sent again, could reach the issuer twice.
+        limits, lookup, got = app['request'].__globals__, socket.getaddrinfo, []
+
+        def slow(*args, **kwargs):
+            time.sleep(1)
+            return lookup(*args, **kwargs)
+
+        def record(listener):
+            conn, _ = listener.accept()
+            conn.settimeout(3)
+            got.append(conn.recv(100))
+        self.addCleanup(limits.__setitem__, 'REQUEST_SECONDS', limits['REQUEST_SECONDS'])
+        self.addCleanup(setattr, socket, 'getaddrinfo', lookup)
+        limits['REQUEST_SECONDS'], socket.getaddrinfo = 0.3, slow
+        start = time.monotonic()
+        self.assertFalse(self.failure(record).sent)
+        self.assertLess(time.monotonic() - start, 0.9)
+        time.sleep(1.5)
+        self.assertIn(got, ([], [b'']))
 
     def test_unreachable_server_got_nothing(self):
         with socket.create_server(('127.0.0.1', 0)) as listener:
