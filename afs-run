@@ -1,0 +1,558 @@
+#!/usr/bin/python3 -I
+"""Device sign-in and supervised AgentleFS worker launch. Linux, Python 3.11+. See SPEC.md."""
+import argparse
+import base64
+import contextlib
+import datetime
+import fcntl
+import hashlib
+import http.client
+import json
+import math
+import os
+from pathlib import Path
+import queue
+import random
+import re
+import signal
+import socket
+import ssl
+import stat
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from urllib.parse import urlencode, urlsplit
+
+ACCESS = 'urn:ietf:params:oauth:token-type:access_token'
+DEVICE = 'urn:ietf:params:oauth:grant-type:device_code'
+EXCHANGE = 'urn:ietf:params:oauth:grant-type:token-exchange'
+UUID = re.compile(r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}')
+REQUEST_SECONDS = 10
+STOPS = (signal.SIGTERM, signal.SIGHUP, signal.SIGINT)
+stopping = False
+
+
+# Raised by the stop handler. Not an Exception, so no library's error handling can swallow it.
+class Stop(BaseException):
+    pass
+
+
+class Transient(Exception):
+    """No usable answer, though not a refusal. `sent` says whether the request may have arrived."""
+
+    def __init__(self, sent):
+        super().__init__()
+        self.sent = sent
+
+
+def stop(*_):
+    # Only the first signal raises, so a second one cannot interrupt the cleanup the first began.
+    # A finalizer can swallow the exception. It cannot undo `stopping`, so every loop checks that too.
+    global stopping
+    if not stopping:
+        stopping = True
+        raise Stop()
+
+
+def require(ok):
+    if not ok:
+        raise ValueError()
+
+
+def origin(url):
+    require(re.fullmatch(r'https?://[A-Za-z0-9.-]+(:[0-9]+)?', url))
+    parsed = urlsplit(url)
+    require(parsed.scheme == 'https' or parsed.hostname == '127.0.0.1')
+    return url
+
+
+def request(base, url, form=None, polling=False, bearer=None, limit=65536, before=math.inf):
+    # Direct connection to the pinned origin. Never replay a POST through redirects.
+    require(url.startswith(base + '/') and url.isprintable())
+    source = urlsplit(origin(base))
+    transport = http.client.HTTPSConnection if source.scheme == 'https' else http.client.HTTPConnection
+    conn = transport(source.hostname, source.port, timeout=5)
+    path = url[len(base):]
+    if bearer:
+        message = ('POST', path, json.dumps(form or {}), {'Authorization': 'Bearer ' + bearer,
+                                                          'Content-Type': 'application/json'})
+    elif form is None:
+        message = ('GET', path)
+    else:
+        message = ('POST', path, urlencode(form), {'Content-Type': 'application/x-www-form-urlencoded'})
+        require(len(message[2]) <= 16384)
+    status, body = exchange(conn, message, limit, min(REQUEST_SECONDS, before - time.monotonic()))
+    require(status == 200 or (polling and status == 400))
+    require(len(body) <= limit)
+    response = json.loads(body)
+    if status == 400:
+        require(response['error'] in ('authorization_pending', 'slow_down'))
+    else:
+        require('error' not in response)
+    return response
+
+
+def exchange(conn, message, limit, seconds):
+    # The network runs in a thread, and we stop waiting for it at the time limit or on a stop. Neither can
+    # interrupt a name lookup, and a time limit raised by a signal can land in the middle of anything.
+    lock, answer = threading.Lock(), queue.SimpleQueue()
+    sent, abandoned, sock = False, False, None
+
+    def work():
+        nonlocal sent, sock
+        signal.pthread_sigmask(signal.SIG_BLOCK, signal.valid_signals())
+        try:
+            conn.connect()
+            with lock:
+                if abandoned:
+                    return  # Reported as not sent, so it must not be.
+                sent, sock = True, conn.sock
+            conn.request(*message)
+            res = conn.getresponse()
+            answer.put((res.status, res.read(limit + 1)))
+        except Exception as failure:
+            answer.put(failure)
+        finally:
+            conn.close()
+
+    threading.Thread(target=work, daemon=True).start()
+    try:
+        result = answer.get(timeout=max(0, seconds))
+    except queue.Empty:
+        result = None
+    finally:
+        with lock:
+            abandoned = True
+            if sock:
+                # Ends a thread still reading. The plain method, since TLS state belongs to that thread.
+                with contextlib.suppress(OSError):
+                    socket.socket.shutdown(sock, socket.SHUT_RDWR)
+    if isinstance(result, ssl.SSLCertVerificationError):
+        raise ValueError()
+    if isinstance(result, tuple) and result[0] != 429 and result[0] < 500:
+        return result
+    raise Transient(sent)
+
+
+def private(folder):
+    folder.mkdir(mode=0o700, exist_ok=True)
+    s = folder.lstat()
+    require(stat.S_ISDIR(s.st_mode) and s.st_uid == os.geteuid() and stat.S_IMODE(s.st_mode) == 0o700)
+
+
+def read(path, raw=False):
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, 'rb') as f:
+        s = os.fstat(fd)
+        require(stat.S_ISREG(s.st_mode) and s.st_uid == os.geteuid()
+                and stat.S_IMODE(s.st_mode) == 0o600 and s.st_size <= 65536)
+        data = f.read(65536)
+        return data.decode() if raw else json.loads(data)
+
+
+def save(path, value):
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as f:
+        try:
+            f.write((value if isinstance(value, str) else json.dumps(value)).encode())
+            f.flush()
+            os.fsync(f.fileno())
+            os.replace(f.name, path)
+            directory = os.open(path.parent, os.O_DIRECTORY)
+            try:
+                os.fsync(directory)
+            finally:
+                os.close(directory)
+        finally:
+            Path(f.name).unlink(missing_ok=True)
+
+
+def machine(state, response, started):
+    access, refresh = response['access_token'], response['refresh_token']
+    require(response['token_type'].lower() == 'bearer' and type(response['expires_in']) is int)
+    require(isinstance(access, str) and isinstance(refresh, str) and access and refresh
+            and refresh != state.get('refresh') and refresh != access and response['expires_in'] > 0)
+    return dict(state, access=access, refresh=refresh, until=started + response['expires_in'])
+
+
+def login(args):
+    issuer = args.issuer
+    meta = request(issuer, issuer + '/.well-known/oauth-authorization-server')
+    require(meta['issuer'] == issuer)
+    start = time.monotonic()
+    flow = request(issuer, meta['device_authorization_endpoint'], {'client_id': args.client_id})
+    uri, code = flow['verification_uri'], flow['user_code']
+    require(uri.startswith(issuer + '/') and uri.isprintable() and code.isprintable())
+    print('Open', uri, 'and enter', code, file=sys.stderr, flush=True)
+    interval = flow.get('interval', 5)
+    require(type(interval) is int and interval >= 1)
+    deadline = start + min(flow['expires_in'], 1800)
+    while time.monotonic() + interval < deadline:
+        require(not stopping)
+        time.sleep(interval)
+        started = time.time()
+        reply = request(issuer, meta['token_endpoint'], dict(
+            grant_type=DEVICE, client_id=args.client_id, device_code=flow['device_code']), polling=True)
+        if 'error' not in reply:
+            return machine(dict(issuer=issuer, endpoint=meta['token_endpoint'],
+                                client=args.client_id, server=args.server, mother=args.mother), reply, started)
+        if reply['error'] == 'slow_down':
+            interval += 5
+    raise ValueError()
+
+
+def storage(server):
+    directory = Path.home() / '.afs-run'
+    private(directory)
+    directory = directory / hashlib.sha256(server.encode()).hexdigest()
+    private(directory)
+    return directory
+
+
+def subject(args, before=math.inf):
+    directory = storage(args.server)
+    path = directory / 'session'
+    fresh = login(args) if args.action == 'login' else None
+    # Lock just this resource's directory, not an inode that rotation replaces. Re-read inside the lock.
+    fd = os.open(directory, os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        deadline = min(time.monotonic() + 10, before)
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    raise Transient(False) from None
+                time.sleep(0.05)
+        if fresh:
+            save(path, fresh)
+            return fresh
+        state = read(path)
+        require(state['server'] == args.server and state['mother'] == args.agent)
+        started = time.time()
+        if state['until'] <= started + 30:
+            try:
+                reply = request(state['issuer'], state['endpoint'], dict(
+                    grant_type='refresh_token', client_id=state['client'], refresh_token=state['refresh']), before=before)
+            except Transient as failure:
+                # The refresh token rotates on use. If it may have arrived, sending it again could look like theft.
+                require(not failure.sent)
+                raise
+            state = machine(state, reply, started)
+            save(path, state)
+        return state
+    finally:
+        os.close(fd)
+
+
+def decode(part):
+    return json.loads(base64.urlsafe_b64decode(part + '=' * (-len(part) % 4)))
+
+
+def check_agent(server, token):
+    # Shape and lifetime guards only. The resource server alone verifies signatures.
+    # The server's clock may be up to 60 seconds ahead of this machine's.
+    header, payload, signature = token.split('.')
+    claims = decode(payload)
+    require(signature and decode(header)['typ'] == 'at+jwt' and claims['iss'] == claims['aud'] == server
+            and claims['sub'] and claims['act']['sid'] and claims['afs_seat']
+            and type(claims['iat']) is int and type(claims['exp']) is int
+            and 0 < claims['exp'] - claims['iat'] <= 900 and claims['iat'] - 60 <= time.time() < claims['exp'])
+    return claims
+
+
+def agent_token(server, response, forbidden):
+    token = response['access_token']
+    require(token not in forbidden and response['issued_token_type'] == ACCESS
+            and response['token_type'].lower() == 'bearer' and 'refresh_token' not in response
+            and type(response['expires_in']) is int and 0 < response['expires_in'] <= 900)
+    check_agent(server, token)
+    return token
+
+
+def encoded(name):
+    return ''.join(chr(b) if chr(b).isalnum() and b < 128 or b in b'_-' else '%%%02X' % b
+                   for b in name.encode())
+
+
+def same_seat(first, current):
+    return all(current.get(k) == first.get(k) for k in ('sub', 'afs_org', 'act', 'afs_seat'))
+
+
+def parent_token(server):
+    # The launch JWT may have expired. Only its identity is used for continuity.
+    # The server authenticates the current JWT and checks the entire seat chain.
+    initial = decode(os.environ['AFS_TOKEN'].split('.')[1])
+    path = Path(os.environ['AFS_TOKEN_FILE'])
+    require(path.is_absolute())
+    token = read(path, raw=True)
+    current = check_agent(server, token)
+    require(initial['iss'] == server and same_seat(initial, current))
+    return token
+
+
+def acquire(args, before=math.inf):
+    if args.hook is not None:
+        data = Path(os.getenv('CLAUDE_PLUGIN_DATA') or Path.home() / '.afs') / 'agents'
+        private(data)
+        kept = read(data / (encoded(args.hook) + '.json'))
+        require(kept['agent'] == args.agent)
+        until = datetime.datetime.fromisoformat(kept['expires_at']).timestamp()
+        token = kept['access_token']
+        claims = check_agent(args.server, token)
+        require(time.time() < until)
+        me = request(args.server, args.server + '/api/whoami', bearer=token, before=before)['me']
+        require(me['kind'] == 'agent' and me['id'] == claims['sub'])
+        return token, min(until, claims['exp']), claims
+
+    if args.action == 'delegate':
+        driver = parent_token(args.server)
+        forbidden = (driver, os.environ['AFS_TOKEN'])
+    else:
+        state = subject(args, before)
+        driver = state['access']
+        forbidden = (driver, state['refresh'])
+    started = time.time()
+    response = request(args.server, args.server + '/oauth/token', dict(
+        grant_type=EXCHANGE, subject_token_type=ACCESS, subject_token=driver, agent=args.agent), before=before)
+    token = agent_token(args.server, response, forbidden)
+    claims = check_agent(args.server, token)
+    if args.action == 'delegate':
+        parent = check_agent(args.server, driver)
+        actor = base64.urlsafe_b64encode(bytes.fromhex(parent['sub'].replace('-', ''))).decode().rstrip('=')
+        require(claims['act']['sub'] == actor and claims['act']['sid'] == parent['act']['sid']
+                and claims['act'].get('act') and claims['exp'] <= parent['exp'])
+    else:
+        require(claims['sub'] == state['mother'])
+    return token, min(started + response['expires_in'], claims['exp']), claims
+
+
+def share_seat(server, agent):
+    # Launches of one agent on this machine share its seat. Each holds this lock, so the last one out can tell.
+    folder = storage(server) / 'agents'
+    private(folder)
+    path = folder / agent
+    deadline = time.monotonic() + 30
+    while True:
+        fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                require(time.monotonic() < deadline)
+                time.sleep(0.05)
+        try:
+            if path.stat().st_ino == os.fstat(fd).st_ino:
+                return path, fd
+        except FileNotFoundError:
+            pass
+        os.close(fd)  # The last one out removed this file while we waited. Take the new one.
+
+
+def give_back_tasks(server, token, before):
+    page = dict(target='me', mark=False)
+    for _ in range(10):
+        reply = request(server, server + '/api/fetch', page, bearer=token, limit=1 << 24, before=before)
+        for row in reply['my_rows']:
+            for claim in row.get('claims', ()):
+                if time.monotonic() >= before:
+                    return
+                ask = dict(action='release', target=row['thing']['id'], claim_number=claim['claim_number'])
+                # A reason is posted as a comment. Where that is refused, release without one.
+                for reason in (dict(reason='The worker stopped before finishing this task.'), {}):
+                    try:
+                        request(server, server + '/api/claim', dict(ask, **reason), bearer=token, before=before)
+                        break
+                    except ValueError:
+                        pass
+                    except Transient:
+                        break  # Go on to the next, while there is time.
+        if 'my_rows_more' not in reply:
+            return
+        page = dict(target='me', page_token=reply['my_rows_more'])
+
+
+def leave_seat(args, path, fd):
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return  # Another launch here still works under this seat.
+    # A hook's seat was taken by the hook, for any sub-agent of that type. It is not ours to give back.
+    if args.token and args.hook is None:
+        give_back(args.server, args.token)
+    path.unlink(missing_ok=True)
+
+
+def give_back(server, token):
+    # Best effort, once the worker is dead. What cannot be given back lapses on the server.
+    claims = decode(token.split('.')[1])
+
+    def give_back_seat(server, token, before):
+        request(server, server + '/api/claim', dict(
+            action='release', target=claims['sub'], claim_number=claims['afs_seat']), bearer=token, before=before)
+
+    # The seat goes last, since the token dies with it, and is tried whatever became of the tasks.
+    for work, seconds in ((give_back_tasks, 4), (give_back_seat, 2)):
+        with contextlib.suppress(Exception):
+            work(server, token, time.monotonic() + seconds)
+
+
+def shutdown_grace(actor):
+    # A child supervisor must force its own group down before its parent
+    # escalates. Reserve half the remaining grace for each successive level.
+    grace = 0.6
+    while 'act' in actor:
+        actor = actor['act']
+        grace /= 2
+    return grace
+
+
+def run(args):
+    # Lock before the exchange that takes the seat, so no other launch gives it back in between.
+    agent = args.agent if UUID.fullmatch(args.agent) else acquire(args)[2]['sub']
+    require(UUID.fullmatch(agent))
+    path, fd = share_seat(args.server, agent)
+    args.token = None
+    try:
+        token, until, initial = acquire(args)
+        require(initial['sub'] == agent)
+        return supervise(args, token, until, initial)
+    finally:
+        try:
+            begin_cleanup()
+        finally:
+            leave_seat(args, path, fd)
+
+
+def supervise(args, token, until, initial):
+    args.token = token
+    require(until > time.time())
+    with tempfile.TemporaryDirectory() as directory:
+        path = Path(directory) / 'token'
+        save(path, token)
+        env = dict(os.environ, AFS_TOKEN=token, AFS_TOKEN_FILE=str(path))
+        # Defer shutdown until the process group exists and cleanup is armed.
+        pending = []
+        for sig in STOPS:
+            signal.signal(sig, lambda *_: pending.append(True))
+        # A child can request renewal before Popen returns. Catch that request
+        # without making the child inherit a blocked signal mask across exec.
+        early_renewal = False
+
+        def remember_renewal(*_):
+            nonlocal early_renewal
+            early_renewal = True
+
+        signal.signal(signal.SIGUSR1, remember_renewal)
+        worker = subprocess.Popen(args.command, env=env, start_new_session=True, umask=args.umask)
+        try:
+            for sig in STOPS:
+                signal.signal(sig, stop)
+            require(not pending)
+            events = {signal.SIGCHLD, signal.SIGUSR1}
+            signal.pthread_sigmask(signal.SIG_BLOCK, events)
+            if early_renewal:
+                os.kill(os.getpid(), signal.SIGUSR1)
+            failures = 0
+            while True:
+                remaining = until - time.time()
+                require(remaining > 0 and not stopping)
+                delay = remaining if args.hook else min(args.renew_every, max(1, remaining / 2), remaining)
+                if failures:
+                    delay = min(remaining, retry_delay(failures))
+                if worker.poll() is not None:
+                    # A negative code is the signal that ended the worker. Report it as a shell does.
+                    return worker.returncode if worker.returncode >= 0 else 128 - worker.returncode
+                event = signal.sigtimedwait(events, delay)
+                if event and event.si_signo == signal.SIGCHLD:
+                    continue
+                require(not args.hook)
+                try:
+                    # Bound even a stalled connection or a contended refresh lock.
+                    fresh, expiry, current = acquire(args, time.monotonic() + until - time.time())
+                except Transient:
+                    failures += 1
+                    continue
+                require(same_seat(initial, current))
+                save(path, fresh)
+                args.token, until, failures = fresh, expiry, 0
+        finally:
+            try:
+                begin_cleanup()
+            finally:
+                end_group(worker, initial['act'])
+
+
+def retry_delay(failures):
+    # Spread out, so workers cut off together do not all come back together.
+    return random.uniform(0.5, 1) * min(60, 2 ** failures)
+
+
+def begin_cleanup():
+    # From here on `stop` does nothing. If it raises just before this, it has already said so itself.
+    global stopping
+    stopping = True
+
+
+def end_group(worker, actor):
+    try:
+        # Nested launchers share this group but supervise their own groups.
+        # Let them run cleanup before forcing the remaining members out.
+        os.killpg(worker.pid, signal.SIGTERM)
+        deadline = time.monotonic() + shutdown_grace(actor)
+        while time.monotonic() < deadline:
+            worker.poll()
+            os.killpg(worker.pid, 0)
+            time.sleep(0.01)
+        os.killpg(worker.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    worker.wait()
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--server', required=True, type=origin)
+    actions = parser.add_subparsers(dest='action', required=True)
+    sign_in = actions.add_parser('login')
+    sign_in.add_argument('--issuer', required=True, type=origin)
+    sign_in.add_argument('--client-id', required=True)
+    sign_in.add_argument('--mother', required=True)
+    for action in ('run', 'delegate'):
+        launch = actions.add_parser(action)
+        launch.add_argument('--renew-every', type=int, default=300)
+        launch.set_defaults(hook=None)
+        if action == 'run':
+            launch.add_argument('--hook')
+        launch.add_argument('agent')
+        launch.add_argument('command', nargs=argparse.REMAINDER)
+    args = parser.parse_args()
+    if args.action == 'login':
+        if not UUID.fullmatch(args.mother):
+            parser.error('--mother must be the UUID of an agent')
+    elif not args.command:
+        parser.error('give the command to run')
+    elif not 0 < args.renew_every <= 450:
+        parser.error('--renew-every must be from 1 to 450')
+    elif args.hook == '':
+        parser.error('--hook must name a sub-agent')
+    args.umask = os.umask(0o077)  # Ours is private. The worker gets the caller's back.
+    for sig in STOPS:
+        signal.signal(sig, stop)
+    if args.action != 'delegate':
+        require('AFS_TOKEN_FILE' not in os.environ)
+    if args.action == 'login':
+        subject(args)
+        return 0
+    return run(args)
+
+
+if __name__ == '__main__':
+    try:
+        sys.exit(main())
+    except (Exception, Stop):
+        # HTTP bodies, JWTs, form fields and exception messages can all carry credentials.
+        sys.exit('afs-run: authorization or worker failed. Check sign-in, private storage and seat.')
